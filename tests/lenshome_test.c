@@ -8,7 +8,7 @@
  * jammed carriage, and a dead hall sensor all have to come out as a hard
  * fault with no marker left behind, and none of the three can be staged
  * on a machine whose hardware works. The head's sysfs is a scratch tree
- * here (GF_SYSFS_DIR) and the step cadence is shortened (GF_LENS_STEP_US),
+ * here (GF_SYSFS_ROOT) and the step cadence is shortened (GF_LENS_STEP_US),
  * so each case is a file layout rather than a broken machine.
  *
  * The healthy sweep needs a carriage that moves, and it is driven by the
@@ -267,7 +267,11 @@ int main(void)
 
     snprintf(root, sizeof(root), "/tmp/lenshome_test.%d", (int)getpid());
     mkdir(root, 0755);
-    setenv("GF_SYSFS_DIR", root, 1);
+    {
+        char sysroot[160];
+        snprintf(sysroot, sizeof(sysroot), "%s/", root);
+        setenv("GF_SYSFS_ROOT", sysroot, 1);
+    }
     setenv("GF_LENS_STEP_US", "2000", 1);
     path_of(run, sizeof(run), "run");
     setenv("GF_RUN_DIR", run, 1);

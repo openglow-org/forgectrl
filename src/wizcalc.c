@@ -100,6 +100,15 @@ double wizcalc_grace_s(double spinup_s, double lo, double hi)
     return g;
 }
 
+int wizcalc_diag_give_up(double now, double limit_s, double abort_at)
+{
+    if (abort_at >= 0.0 && now - abort_at > WIZCALC_DIAG_GRACE_S)
+        return 1;
+    if (now > limit_s + WIZCALC_DIAG_GRACE_S)
+        return 2;
+    return 0;
+}
+
 static void add_why(char *why, size_t len, int *n, const char *text)
 {
     size_t have = strlen(why);
@@ -133,8 +142,11 @@ int wizcalc_sensors_judge(const wizcalc_sensors_t *s, char *why, size_t len)
         add_why(why, len, &n, t);
     }
     for (int i = 0; i < 4; i++) {
-        if (s->ir[i] < 0)
+        if (s->ir[i] < 0) {
+            snprintf(t, sizeof(t), "lid IR %d unreadable", i + 1);
+            add_why(why, len, &n, t);
             continue;
+        }
         if (s->ir_alert > 0.0 && (double)s->ir[i] >= s->ir_alert) {
             snprintf(t, sizeof(t), "lid IR %d reads %ld, at the %.0f alert tier", i + 1,
                      s->ir[i], s->ir_alert);
@@ -145,9 +157,13 @@ int wizcalc_sensors_judge(const wizcalc_sensors_t *s, char *why, size_t len)
         snprintf(t, sizeof(t), "%d accelerometer events at rest", s->accel_events);
         add_why(why, len, &n, t);
     }
-    if (s->pgood == 0)
+    if (s->pgood < 0)
+        add_why(why, len, &n, "laser supply power-good unreadable");
+    else if (s->pgood == 0)
         add_why(why, len, &n, "laser supply power-good not sampled good");
-    if (s->hv_current > 10) {
+    if (s->hv_current < 0)
+        add_why(why, len, &n, "HV current unreadable");
+    else if (s->hv_current > 10) {
         snprintf(t, sizeof(t), "HV current %ld at rest", s->hv_current);
         add_why(why, len, &n, t);
     }
@@ -222,6 +238,17 @@ int wizcalc_ring_readable(const long *sums, int at, long floor)
     if (ring_levels(sums, at, &s_med, &q_med) < 2)
         return 0;
     return s_med >= floor && s_med * 2 >= q_med * 3;
+}
+
+int wizcalc_lid_wait_reason(int rc, int timeout_s, char *why, size_t len)
+{
+    if (rc == -2)
+        snprintf(why, len, "the lid was not closed within %d min", (timeout_s + 59) / 60);
+    else if (rc == -3)
+        snprintf(why, len, "the lid switches could not be read");
+    else
+        return 0;
+    return 1;
 }
 
 int wizcalc_z_concur(const long *pos, int n, long tol)

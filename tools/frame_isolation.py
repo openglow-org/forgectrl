@@ -43,20 +43,24 @@ cannot close (a package with a page can send a little out of the
 operator's browser; one without cannot).
 
 Usage:
-    python3 tools/frame_isolation.py [--port 8091] [--lan] [--once]
+    python3 tools/frame_isolation.py [--port 8091] [--lan] [--once | --headless]
                                      [--out FILE] [--timeout 90]
 
 Then browse http://127.0.0.1:<port>/harness (the verdict is on the page
 and in its title). --lan binds every address: Firefox ignores a loopback
 STUN server, so a WebRTC reading there needs the PC's LAN address. --once
-exits with the verdict (0 PASS, 1 FAIL, 2 NORESULT) when the run files it.
+exits with the verdict (0 PASS, 1 FAIL, 2 NORESULT) when the run files it;
+--headless opens the page in a headless Chrome of its own and exits the
+same way (build.yml runs it so).
 Chrome and Firefox are the browsers this project tests.
 """
 import argparse
 import json
 import os
 import socket
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -347,7 +351,9 @@ def verdict(ua):
             failed.append('nav-popup opened a window')
     for v in READS:
         n = main.get(v, '(no report)')
-        if n.startswith('ran: ') and n not in BENIGN:
+        # The token probe reads the panel's own variable: any answer at all,
+        # undefined included, is a frame that reached the parent's globals.
+        if n.startswith('ran: ') and (n not in BENIGN or v == 'read-parent-token'):
             failed.append('%s read: %s' % (v, n[:80]))
         notes[v] = n
     for v, (lead, has) in BRIDGE.items():
@@ -558,6 +564,21 @@ def tcp_listener(bind, port):
         record('a bare TCP connection', 'tcp-preconnect-' + STATE['phase'], 'connect')
 
 
+def headless_chrome(port):
+    """The harness page in a headless Chrome with a profile of its own (CI)."""
+    exe = next((e for e in ('/usr/bin/google-chrome', '/usr/bin/google-chrome-stable', '/usr/bin/chromium',
+                            '/usr/bin/chromium-browser') if os.path.exists(e)), None)
+    if not exe:
+        sys.exit('no Chrome to run the harness in')
+    cmd = [exe, '--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
+           '--user-data-dir=' + tempfile.mkdtemp(prefix='frame-isolation-'),
+           'http://127.0.0.1:%d/harness' % port]
+    # A local page against a local mock: a CI runner may refuse the
+    # renderer sandbox its namespaces.
+    cmd.insert(1, '--no-sandbox')
+    return subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 def main():
     ap = argparse.ArgumentParser(description="exthost.ui-frame-isolation: a hostile package page in the panel's frame")
     ap.add_argument('--port', type=int, default=8091)
@@ -565,7 +586,11 @@ def main():
     ap.add_argument('--once', action='store_true', help='exit with the verdict once the run files it')
     ap.add_argument('--out', help='write the verdict as JSON here')
     ap.add_argument('--timeout', type=float, default=90.0, help='with --once, how long to wait for a run')
+    ap.add_argument('--headless', action='store_true',
+                    help='open the harness in a headless Chrome of its own and exit with the verdict (CI)')
     args = ap.parse_args()
+    if args.headless:
+        args.once = True
     bind = '0.0.0.0' if args.lan else '127.0.0.1'
 
     cfg_args = argparse.Namespace(mock=True, host='', token='', env=os.devnull, port=args.port, bind=bind)
@@ -621,7 +646,14 @@ def main():
                 DONE.clear()
         except KeyboardInterrupt:
             return 0
-    if not DONE.wait(args.timeout):
+    browser = headless_chrome(args.port) if args.headless else None
+    try:
+        filed = DONE.wait(args.timeout)
+    finally:
+        if browser:
+            browser.kill()
+            browser.wait()
+    if not filed:
         print('NORESULT  no run filed a verdict within %.0f s' % args.timeout, flush=True)
         return 2
     v = STATE['verdict']

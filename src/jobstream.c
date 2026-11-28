@@ -13,6 +13,8 @@
 #define _GNU_SOURCE
 #include "jobstream.h"
 #include "fflog.h"
+#include "paths.h"
+#include "picsnap.h"
 #include "testhook.h"
 
 #include <arpa/inet.h>
@@ -27,13 +29,6 @@
 #include <time.h>
 #include <unistd.h>
 
-/* The sysfs tree and the run directory, or their test hooks in a
- * host-test run (testhook.h). */
-static const char *sysfs_root(void)
-{
-    const char *r = ff_test_hook("GF_SYSFS_ROOT");
-    return r ? r : "/sys/glowforge";
-}
 
 /* The Grbl port, or the test hook GF_GRBL_PORT in a host-test run. */
 static int grbl_port(void)
@@ -96,7 +91,7 @@ int jobstream_sender_blocks(void)
 static long rd_long(const char *attr, long fallback)
 {
     char path[192], text[32];
-    snprintf(path, sizeof(path), "%s/%s", sysfs_root(), attr);
+    snprintf(path, sizeof(path), "%s%s", ff_sysfs_root(), attr);
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0)
         return fallback;
@@ -205,18 +200,30 @@ static int reset_on_new_connection(void)
     return rc;
 }
 
-/* One sample of the witnesses, into the run's record and to the caller. */
-static void witness(const jobstream_cfg_t *cfg, jobstream_run_t *run, double t, int *dark_run)
+/* A PIC attribute of this sample's round (picsnap.h): the snapshot's when
+ * it serves the round, else the attribute read. */
+static long rd_pic(const picsnap_t *snap, const char *attr)
+{
+    long v;
+    return picsnap_get(snap, attr, &v) ? v : rd_long(attr, 0);
+}
+
+/* One sample of the witnesses, into the run's record and to the caller.
+ * The tube current and the lid IR are one round of PIC readings (snap,
+ * the run's own). */
+static void witness(const jobstream_cfg_t *cfg, jobstream_run_t *run, picsnap_t *snap, double t,
+                    int *dark_run)
 {
     jobstream_sample_t s;
     s.t = t;
-    s.hv = rd_long("pic/hv_current", 0);
+    picsnap_take(snap, ff_sysfs_root());
+    s.hv = rd_pic(snap, "pic/hv_current");
     s.tp = rd_long("head/beam_detect_analog", 0);
     s.lon = rd_long("cnc/laser_on_sampled", 0);
-    s.ir[0] = rd_long("pic/lid_ir_1", 0);
-    s.ir[1] = rd_long("pic/lid_ir_2", 0);
-    s.ir[2] = rd_long("pic/lid_ir_3", 0);
-    s.ir[3] = rd_long("pic/lid_ir_4", 0);
+    s.ir[0] = rd_pic(snap, "pic/lid_ir_1");
+    s.ir[1] = rd_pic(snap, "pic/lid_ir_2");
+    s.ir[2] = rd_pic(snap, "pic/lid_ir_3");
+    s.ir[3] = rd_pic(snap, "pic/lid_ir_4");
     run->samples++;
     if (s.hv > run->hv_max)
         run->hv_max = s.hv;
@@ -256,6 +263,7 @@ int jobstream_run(const jobstream_cfg_t *cfg, jobstream_run_t *run, char *err, s
     size_t sent_len[JOBSTREAM_INFLIGHT_LINES] = { 0 }, inflight = 0;
     int barrier = 0, have_held = 0, stray_said = 0, banners = 0, foreign = 0;
     char said[96] = "";                 /* the controller's last word since the last ok */
+    picsnap_t snap = { 0 };             /* the witness's PIC rounds */
     memset(run, 0, sizeof(*run));
     run->tp_base = -1;
 
@@ -274,7 +282,7 @@ int jobstream_run(const jobstream_cfg_t *cfg, jobstream_run_t *run, char *err, s
         double now = mono_s(), t = now - t0;
 
         if (tickn % div == 0)
-            witness(cfg, run, t, &dark_run);
+            witness(cfg, run, &snap, t, &dark_run);
 
         /* The controller's answers, read to the run's end: an alarm or a
          * reset in the end's dark wait is the run's too. */
@@ -437,6 +445,31 @@ fail:
     return -1;
 
 failed_closed:
+    /* What the controller sent before it closed and the run had not read
+     * yet: a write that failed before the welcome was read is a refusal
+     * only if no welcome came. */
+    if (!banners) {
+        ssize_t r;
+        while ((r = read(fd, rx + rxn, sizeof(rx) - 1 - rxn)) > 0) {
+            rxn += (size_t)r;
+            if (rxn >= sizeof(rx) - 1)
+                break;
+        }
+        rx[rxn] = '\0';
+        for (char *l = rx, *nl; *l; l = nl + 1) {
+            nl = strchr(l, '\n');
+            if (nl)
+                *nl = '\0';
+            while (*l == '\r' || *l == ' ')
+                l++;
+            if (line_is_banner(l))
+                banners++;
+            else
+                line_said(l, said, sizeof(said));
+            if (!nl)
+                break;
+        }
+    }
     close(fd);
     if (!banners) {
         /* No welcome: the controller turned the connection away at the

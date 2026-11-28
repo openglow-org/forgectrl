@@ -33,7 +33,7 @@ static const char record_text[] =
     "\"acceptance\":{\"pressed_at\":\"2026-09-04T20:03:00Z\"},"
     "\"account\":{\"name\":\"owner\",\"uid\":1000,\"created\":\"2026-09-04T20:04:00Z\"},"
     "\"machine\":{\"model\":\"pro\",\"tec\":true,\"camera\":\"ov5648\",\"firmware\":\"0.0.1\","
-    "\"build_kind\":\"dev\",\"head\":{\"hw_id\":\"3\",\"serial_hash\":\"HHHHH-HHHHH\","
+    "\"build\":\"dev\",\"head\":{\"hw_id\":\"3\",\"serial_hash\":\"HHHHH-HHHHH\","
     "\"version\":\"1.2\"}},"
     "\"wizards\":{"
     "\"laser.focus\":{\"version\":1,\"completed\":\"2026-09-06T13:24:00Z\","
@@ -93,6 +93,7 @@ int main(void)
     CHECK(strstr(page, "Safety and risk") && strstr(page, "0123456789abcdef") &&
           strstr(page, "typed") && strstr(page, "checked") && strstr(page, "2026-09-04T20:03:00Z"),
           "the acknowledgment with the press");
+    CHECK(strstr(page, "<th>Build</th><td>dev</td>"), "the build the record's writer names (machine.build)");
     CHECK(strstr(page, "Terms") && strstr(page, "(seeded"), "a document the SD card's seed accepted says so");
     CHECK(strstr(page, "Privacy") && strstr(page, "not accepted"), "a document not in the record says so");
 

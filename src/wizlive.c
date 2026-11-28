@@ -257,9 +257,11 @@ static int live_begin(live_t *L, json_t *r)
     wiz_phase("the lens finds its reference on the hall sensor");
     int rc = wiz_z_reference(r, 2);
     if (rc != 0) {
-        wiz_finish_err(rc == -2 ? "the lens never reached the hall sensor in 200 steps"
-                       : rc == -3 ? "the lens reference passes disagree"
-                                  : "the lens reference could not run");
+        if (rc == -2)
+            wiz_finish_err("the lens never reached the hall sensor in its bound of %d steps",
+                           LENSHOME_MAX_SWEEP_STEPS);
+        else
+            wiz_finish_err(rc == -3 ? "the lens reference passes disagree" : "the lens reference could not run");
         return -1;
     }
     /* The controller takes its Z frame from the reference marker: write
@@ -306,20 +308,50 @@ static int live_begin(live_t *L, json_t *r)
     return 0;
 }
 
+/* $X's answer, read within one 5 s: 0 when it came. Only an ok or an
+ * error line answers $X. An ALARM line is the controller's own, pushed as
+ * it enters an alarm and never an answer, so one read in the wait is
+ * passed over and the wait goes on within the same 5 s. */
+static int unlock_answered(int fd, char *line, size_t len)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    double until = (double)ts.tv_sec + ts.tv_nsec / 1e9 + 5.0;
+    int left = 5;
+    for (;;) {
+        line[0] = '\0';
+        if (wiz_grbl_expect_unaborted(fd, "ok", line, len, left) == 0 || !strncmp(line, "error", 5))
+            return 0;
+        if (strncmp(line, "ALARM", 5) != 0)
+            return -1;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        left = (int)(until - ((double)ts.tv_sec + ts.tv_nsec / 1e9));
+        if (left < 1)
+            return -1;
+    }
+}
+
 /* G92.1 to the running controller after an unlock: a program stopped
  * before its tail leaves the origin it declared, which the controller
- * stores and would restore at its next start. 0 when it was taken. */
+ * stores and would restore at its next start. 0 when it was taken. It
+ * runs after an abort too, the session's abort standing: each answer is
+ * waited for in its own 5 s. A $X with no answer in its 5 s leaves one
+ * in flight, which G92.1's read would take as its own, so G92.1 is not
+ * sent and the origin is said not cleared. */
 static int clear_g92(void)
 {
     int fd = wiz_grbl_connect();
     if (fd < 0)
         return -1;
     char line[160];
-    wiz_grbl_expect(fd, "Grbl", line, sizeof(line), 5);
+    wiz_grbl_expect_unaborted(fd, "Grbl", line, sizeof(line), 5);
     wiz_grbl_send(fd, "$X");
-    wiz_grbl_expect(fd, "ok", line, sizeof(line), 5);
+    if (unlock_answered(fd, line, sizeof(line)) != 0) {
+        close(fd);
+        return -1;
+    }
     wiz_grbl_send(fd, "G92.1");
-    int rc = wiz_grbl_expect(fd, "ok", line, sizeof(line), 5);
+    int rc = wiz_grbl_expect_unaborted(fd, "ok", line, sizeof(line), 5);
     close(fd);
     return rc;
 }

@@ -109,6 +109,10 @@ int main(void)
     CHECK(wizcalc_floor(60000.0, 0.55, 1000.0, 20000.0) == 20000.0, "the floor clamps to the high end");
     CHECK(wizcalc_grace_s(3.6, 5.0, 60.0) == 8.6, "the grace is spin-up plus 5 s");
     CHECK(wizcalc_grace_s(0.0, 5.0, 60.0) == 5.0, "the grace clamps low");
+    CHECK(wizcalc_diag_give_up(100.0, 600.0, 90.0) == 0 && wizcalc_diag_give_up(106.0, 600.0, 90.0) == 1,
+          "a diagnostic that does not answer an abort is given up after the grace");
+    CHECK(wizcalc_diag_give_up(600.0, 600.0, -1.0) == 0 && wizcalc_diag_give_up(616.0, 600.0, -1.0) == 2,
+          "a diagnostic that runs past its bound is given up");
 
     wizcalc_sensors_t s = {
         .down_c = 22.4, .up_c = 21.9, .chassis_c = 28.0, .soc_c = 45.0,
@@ -142,6 +146,16 @@ int main(void)
     s.down_c = NAN;
     CHECK(wizcalc_sensors_judge(&s, why, sizeof(why)) == 1 && strstr(why, "unreadable"),
           "an unreadable coolant sensor is a reason");
+    s.down_c = 22.4;
+    s.ir[1] = -1;
+    s.pgood = -1;
+    s.hv_current = -1;
+    bad = wizcalc_sensors_judge(&s, why, sizeof(why));
+    CHECK(bad == 3 && strstr(why, "lid IR 2") && strstr(why, "power-good") && strstr(why, "HV current"),
+          "a lid IR channel, the power-good and the HV current unreadable are three reasons");
+    s.ir[1] = 120;
+    s.pgood = 1;
+    s.hv_current = 0;
 
     long pos[5] = { 40, 42, 41, 40, 42 };
     CHECK(wizcalc_z_concur(pos, 5, 4), "passes within 4 steps agree");
@@ -203,6 +217,16 @@ int main(void)
     CHECK(wizcalc_may_act(NULL, "def"), "no owner at all takes anyone");
     CHECK(wizcalc_may_act("abc", ""), "a tool with no session acts");
     CHECK(wizcalc_may_act("abc", NULL), "a tool with no session acts, NULL form");
+
+    /* The lid-close wait's reason: what the operator is told is the fault. */
+    char lw[96] = "";
+    CHECK(wizcalc_lid_wait_reason(-3, 120, lw, sizeof(lw)) && strstr(lw, "could not be read") &&
+          !strstr(lw, "not closed"), "switches unread: the reason says they could not be read, not that the lid "
+          "was left open");
+    CHECK(wizcalc_lid_wait_reason(-2, 120, lw, sizeof(lw)) && strstr(lw, "not closed within 2 min"),
+          "nobody closed it in its 120 s: the reason says so, in minutes");
+    CHECK(!wizcalc_lid_wait_reason(-1, 120, lw, sizeof(lw)) && !wizcalc_lid_wait_reason(0, 120, lw, sizeof(lw)),
+          "an abort and a closed lid: no reason (an abort names itself)");
 
     printf("%s: %d failure(s)\n", failures ? "FAIL" : "PASS", failures);
     return failures ? 1 : 0;

@@ -165,6 +165,7 @@ struct stream_ctx {
     size_t        chunk_len;
     size_t        off;
     int           opened;   /* the opening delimiter has been sent */
+    int           background; /* a program's stream: it ends when a job arms */
 };
 
 static ssize_t stream_cb(void *cls, uint64_t pos, char *buf, size_t max)
@@ -173,6 +174,10 @@ static ssize_t stream_cb(void *cls, uint64_t pos, char *buf, size_t max)
     struct stream_ctx *sc = cls;
 
     if (sc->off >= sc->chunk_len) {
+        /* A program's stream waits out an armed window as its snapshot
+         * does (cb_snapshot): it ends at the frame after the arm. */
+        if (sc->background && cool_armed())
+            return U_STREAM_END;
         const uint8_t *jpg;
         long len = cam_client_next(sc->cl, &jpg);
         if (len < 0)
@@ -369,7 +374,8 @@ static unsigned cam_err_status(const char *err)
     return (strstr(err, "busy") || !strcmp(err, CAM_ERR_LID)) ? 409 : 503;
 }
 
-static int do_stream(cam_id_t cam, int local, double fps, int lamp, struct _u_response *res)
+static int do_stream(cam_id_t cam, int local, double fps, int lamp, int background,
+                     struct _u_response *res)
 {
     char err[256];
     cam_client_t *cl = cam_client_open(cam, local, fps, lamp, err, sizeof(err));
@@ -382,6 +388,7 @@ static int do_stream(cam_id_t cam, int local, double fps, int lamp, struct _u_re
         return reply_error(res, 500, "out of memory");
     }
     sc->cl = cl;
+    sc->background = background;
 
     ulfius_add_header_to_response(res, "Content-Type",
         "multipart/x-mixed-replace; boundary=" BOUNDARY);
@@ -434,7 +441,18 @@ static int cb_stream(const struct _u_request *req, struct _u_response *res,
         if (lamp < 0 || lamp > 1023)
             return reply_error(res, 400, "lamp must be 0..1023");
     }
-    return do_stream(cam, auth_local_viewer(req), fps, lamp, res);
+    /* background=1 marks a program's stream (a package page's), as on a
+     * snapshot: refused while a job is armed, and ended when one arms. The
+     * operator's own live view is unmarked. */
+    int background = 0;
+    if ((v = u_map_get(req->map_url, "background")) != NULL) {
+        if (strcmp(v, "1") && strcmp(v, "0"))
+            return reply_error(res, 400, "background must be '0' or '1'");
+        background = !strcmp(v, "1");
+        if (background && cool_armed())
+            return reply_error(res, 409, CAM_ERR_ARMED);
+    }
+    return do_stream(cam, auth_local_viewer(req), fps, lamp, background, res);
 }
 
 static int cb_h264(const struct _u_request *req, struct _u_response *res,
@@ -727,8 +745,8 @@ static int valid_air_rpm(const char *v)     { return valid_gate("cool_tach_air_a
 static int valid_purge_cur(const char *v)   { return valid_gate("cool_purge_min_current", v); }
 static int valid_grace_s(const char *v)     { return valid_gate("cool_fan_grace_s", v); }
 /* ADC counts at the air-assist run duty; the bench measured about 20. */
-static int valid_aa_offset(const char *v)  { return valid_range(v, 0, 60); }
-static int valid_cool_s(const char *v)     { return valid_range(v, 0, 1800); }
+static int valid_aa_offset(const char *v)  { return valid_range(v, 0, COOL_AA_OFFSET_MAX_COUNTS); }
+static int valid_cool_s(const char *v)     { return valid_range(v, 0, COOL_COOLDOWN_SETTING_MAX_S); }
 
 /* GRBL-mode tunables, read by the controller from the same file. The
  * button wait runs with the laser latch unlocked and the controller
@@ -1991,64 +2009,23 @@ static int cb_settings_post(const struct _u_request *req,
             return reply_error(res, 409, why);
     }
 
-    double tmax, tresume, tcrit;
-    effective_temp(req, "cool_temp_max", &tmax);
-    effective_temp(req, "cool_temp_resume", &tresume);
-    effective_temp(req, "cool_temp_critical_c", &tcrit);
-    if (tresume >= tmax)
-        return reply_error(res, 400,
-            "cool_temp_resume must be below cool_temp_max");
-    /* The critical line above a ceiling that gates (gates.h). */
-    if (gate_critical_refused(tmax, tcrit))
-        return reply_error(res, 400,
-            "cool_temp_critical_c must be above cool_temp_max");
-    /* A ceiling at its off end is no ceiling (every gate is off by value
-     * on its own): the floor below is held under a ceiling that gates. */
-    const gate_setting_t *ceil = gate_setting_find("cool_temp_max");
-    int ceiling_off = ceil && ceil->off_end > 0 && tmax >= ceil->hi;
-    /* The low side: floor under start under ceiling, each relation held
-     * only between gates that are on (zero is a floor or a start gate
-     * off, its own off end). */
-    double tmin, tstart;
-    effective_temp(req, "cool_temp_min", &tmin);
-    effective_temp(req, "cool_temp_start", &tstart);
-    const gate_setting_t *flo = gate_setting_find("cool_temp_min");
-    const gate_setting_t *sta = gate_setting_find("cool_temp_start");
-    int floor_off = flo && tmin <= flo->lo;
-    int start_off = sta && tstart <= sta->lo;
-    if (!floor_off && !start_off && tmin >= tstart)
-        return reply_error(res, 400,
-            "cool_temp_min must be below cool_temp_start");
-    if (!floor_off && !ceiling_off && tmin >= tmax)
-        return reply_error(res, 400,
-            "cool_temp_min must be below cool_temp_max");
-    /* The start gate is deliberately not pinned under the ceiling: a
-     * bench drill drops the ceiling to the loop's own reading (the
-     * gate-off trip leg, the critical-tier drill), and a start gate
-     * above such a ceiling holds twice over - odd, and safe. */
-    /* The TEC's hysteresis pair: off under on. The pair is not pinned
-     * above the floor here - a bench drill raises the floor over the
-     * live reading - because the engine's runtime clamp already forces
-     * the TEC off within a degree of the floor. */
-    double teon, teoff;
-    effective_temp(req, "cool_tec_on_c", &teon);
-    effective_temp(req, "cool_tec_off_c", &teoff);
-    if (gate_tec_refused(teon, teoff))
-        return reply_error(res, 400,
-            "cool_tec_off_c must be below cool_tec_on_c");
-    /* The fire watch: within each quartile the alert must sit under the
-     * critical while both tiers are on (zero is a tier off). */
-    double fa, fc;
-    effective_temp(req, "cool_fire_q1_alert", &fa);
-    effective_temp(req, "cool_fire_q1_critical", &fc);
-    if (fa > 0 && fc > 0 && fa >= fc)
-        return reply_error(res, 400,
-            "cool_fire_q1_alert must be below cool_fire_q1_critical");
-    effective_temp(req, "cool_fire_q2_alert", &fa);
-    effective_temp(req, "cool_fire_q2_critical", &fc);
-    if (fa > 0 && fc > 0 && fa >= fc)
-        return reply_error(res, 400,
-            "cool_fire_q2_alert must be below cool_fire_q2_critical");
+    /* The checks between keys, on the values the write would leave
+     * (gates.h). */
+    gate_pairs_t pairs;
+    effective_temp(req, "cool_temp_max", &pairs.temp_max);
+    effective_temp(req, "cool_temp_resume", &pairs.temp_resume);
+    effective_temp(req, "cool_temp_critical_c", &pairs.temp_critical);
+    effective_temp(req, "cool_temp_min", &pairs.temp_min);
+    effective_temp(req, "cool_temp_start", &pairs.temp_start);
+    effective_temp(req, "cool_tec_on_c", &pairs.tec_on);
+    effective_temp(req, "cool_tec_off_c", &pairs.tec_off);
+    effective_temp(req, "cool_fire_q1_alert", &pairs.fire_q1_alert);
+    effective_temp(req, "cool_fire_q1_critical", &pairs.fire_q1_critical);
+    effective_temp(req, "cool_fire_q2_alert", &pairs.fire_q2_alert);
+    effective_temp(req, "cool_fire_q2_critical", &pairs.fire_q2_critical);
+    const char *pair_why = gate_pairs_refused(&pairs);
+    if (pair_why)
+        return reply_error(res, 400, pair_why);
 
     /* The XY microstep mode is read by the GRBL controller at its start
      * only: a change of the stored value restarts an idle GRBL
@@ -2089,6 +2066,27 @@ static int cb_settings_post(const struct _u_request *req,
         keys[nset] = swept_keys[i];
         vals[nset] = swept_vals[i];
         nset++;
+    }
+    /* The stored mode and the mode that runs stay one: a write that would
+     * select cloud mode is POST /mode's (its checks are the switch's), and
+     * one that leaves it switches to GRBL first, refused with the switch. */
+    const char *rcm = NULL;
+    for (size_t i = 0; i < nset; i++)
+        if (!strcmp(keys[i], "controller_mode"))
+            rcm = vals[i];
+    if (rcm || ce) {
+        char cm[16] = "", why[160];
+        if (!rcm)
+            rcm = settings_get("controller_mode", cm, sizeof(cm)) == 0 ? cm : "grbl";
+        int cloud_on = ce ? !strcmp(ce, "1") : settings_get_bool("cloud_enabled", 0);
+        int to_cloud = !strcmp(rcm, "cloud") && cloud_on;
+        if (to_cloud && !super_cloud_selected())
+            return reply_error(res, 409, "switch to cloud mode with POST /mode");
+        if (!to_cloud && super_mode_leave_cloud(why, sizeof(why)) != 0) {
+            char msg[200];
+            snprintf(msg, sizeof(msg), "cannot leave cloud mode: %s", why);
+            return reply_error(res, 409, msg);
+        }
     }
     if (ext_accept) {
         if (setup_on_demand_accept("extensions", ext_accept, "typed") != 0)
@@ -2797,17 +2795,19 @@ static void events_gather_state(events_snap_t *s)
         snap_str(o, "controller", s->controller, sizeof(s->controller));
         json_decref(o);
     }
-    if (cool_status_json(body, sizeof(body)) >= 0 && (o = json_loads(body, 0, NULL))) {
-        snap_str(o, "verdict", s->verdict, sizeof(s->verdict));
-        snap_str(o, "phase", s->phase, sizeof(s->phase));
-        s->fire_ok = json_is_true(json_object_get(o, "fire_ok"));
-        s->armed = json_is_true(json_object_get(o, "armed"));
-        if (json_is_number(json_object_get(o, "down_c")))
-            s->down_c = json_number_value(json_object_get(o, "down_c"));
-        if (json_is_number(json_object_get(o, "up_c")))
-            s->up_c = json_number_value(json_object_get(o, "up_c"));
-        json_decref(o);
-    }
+    /* The engine's published fields, read under its lock (cool_view), the
+     * two temperatures to the hundredth as GET /cool/status carries them. */
+    cool_view_t cv;
+    cool_view(&cv);
+    snprintf(s->verdict, sizeof(s->verdict), "%s", cv.verdict);
+    snprintf(s->phase, sizeof(s->phase), "%s", cv.phase);
+    s->fire_ok = cv.fire_ok;
+    s->armed = cv.armed;
+    char num[48];
+    snprintf(num, sizeof(num), "%.2f", cv.down_c);
+    s->down_c = strtod(num, NULL);
+    snprintf(num, sizeof(num), "%.2f", cv.up_c);
+    s->up_c = strtod(num, NULL);
 
     /* The GRBL controller's own report, while one runs. A file that is
      * not current keeps what it last said (no edge comes of it), and the
@@ -3755,6 +3755,7 @@ static int ssh_init(const char *action)
                        "digits, / . _ and -: sshd's init is not run");
         return -1;
     }
+    int ceiling = stopsig_fd_ceiling();     /* for the child's close, read before the fork */
     pid_t pid = stopsig_fork();
     if (pid < 0)
         return -1;
@@ -3765,10 +3766,8 @@ static int ssh_init(const char *action)
             dup2(null, 1);
             dup2(null, 2);
         }
-        /* Nothing of forgectrl's goes along (extpkg.c does the same). */
-        if (close_range(3, ~0U, 0) != 0)
-            for (int fd = 3; fd < 1024; fd++)
-                close(fd);
+        /* Nothing of forgectrl's goes along (extpkg.c's spawn does the same). */
+        stopsig_close_inherited(ceiling);
         execl(path, path, action, (char *)NULL);
         _exit(127);
     }
@@ -4009,7 +4008,7 @@ static int cb_root(const struct _u_request *req, struct _u_response *res,
         if (!auth_read_ok(req, res))
             return U_CALLBACK_COMPLETE;
         if (!strcmp(action, "stream"))
-            return do_stream(CAM_LID, 0, 0, -1, res);
+            return do_stream(CAM_LID, 0, 0, -1, 0, res);
         if (!strcmp(action, "snapshot"))
             return do_snapshot(CAM_LID, 1, SNAP_Q_DEF, -1, 0, res);
         return reply_error(res, 400, "unknown action");
@@ -4195,16 +4194,14 @@ static int reset_hold_s(void)
  * engine's bench overrides, and nothing on a machine sets one. The
  * test hooks are listed apart, below. */
 static const char *const ENV_OVERRIDES[] = {
-    "FFLOG_CONF", "FFLOG_LEVEL", "FFLOG_SOCK", "FFLOG_STDERR",
-    "FORGECTRL_CLOUD_BIN", "FORGECTRL_CONF", "FORGECTRL_CURL", "FORGECTRL_DATA_DIR",
-    "FORGECTRL_EXT_HOST_TOKEN", "FORGECTRL_EXT_INDEX_URL", "FORGECTRL_EXT_STAGE", "FORGECTRL_EXT_STATUS",
-    "FORGECTRL_FLAG_EVERY", "FORGECTRL_FORGEEXT", "FORGECTRL_GPU_CHECK", "FORGECTRL_GPU_PASSES",
-    "FORGECTRL_GRBL_BIN", "FORGECTRL_H264_GOP", "FORGECTRL_H264_KBPS", "FORGECTRL_HOST_TEST",
-    "FORGECTRL_LAMP", "FORGECTRL_LICENSES", "FORGECTRL_NEON_CHECK", "FORGECTRL_NO_CACHED_BUFS",
-    "FORGECTRL_NO_GPU", "FORGECTRL_NO_H264", "FORGECTRL_NO_HW_SKIP", "FORGECTRL_NO_NEON",
-    "FORGECTRL_NO_VPU", "FORGECTRL_PORT", "FORGECTRL_RELCHECK_DOWNLOAD_FMT", "FORGECTRL_RELCHECK_URL",
-    "FORGECTRL_SSHD_INIT", "FORGECTRL_STREAM_FPS", "FORGECTRL_STREAM_Q", "FORGECTRL_TLS_PORT",
-    "FORGECTRL_WIZ_SHOTS",
+    "FFLOG_CONF", "FFLOG_LEVEL", "FFLOG_SOCK", "FFLOG_STDERR", "FORGECTRL_CLOUD_BIN", "FORGECTRL_CONF",
+    "FORGECTRL_DATA_DIR", "FORGECTRL_EXT_HOST_TOKEN", "FORGECTRL_FLAG_EVERY", "FORGECTRL_GPU_CHECK",
+    "FORGECTRL_GPU_PASSES", "FORGECTRL_GRBL_BIN", "FORGECTRL_H264_GOP", "FORGECTRL_H264_KBPS",
+    "FORGECTRL_HOST_TEST", "FORGECTRL_LAMP", "FORGECTRL_LICENSES", "FORGECTRL_NEON_CHECK",
+    "FORGECTRL_NO_CACHED_BUFS", "FORGECTRL_NO_GPU", "FORGECTRL_NO_H264", "FORGECTRL_NO_HW_SKIP",
+    "FORGECTRL_NO_NEON", "FORGECTRL_NO_VPU", "FORGECTRL_PORT", "FORGECTRL_RELCHECK_DOWNLOAD_FMT",
+    "FORGECTRL_RELCHECK_URL", "FORGECTRL_SSHD_INIT", "FORGECTRL_STREAM_FPS", "FORGECTRL_STREAM_Q",
+    "FORGECTRL_TLS_PORT",
     "GFCOOL_AA_OFFSET_COUNTS", "GFCOOL_ACCEL_ABORT", "GFCOOL_ACCEL_X_ALERT", "GFCOOL_ACCEL_Y_ALERT",
     "GFCOOL_COOLDOWN_MAX_S", "GFCOOL_COOLDOWN_S", "GFCOOL_FAN_GRACE_S",
     "GFCOOL_FIRE_Q1_ALERT", "GFCOOL_FIRE_Q1_CRIT", "GFCOOL_FIRE_Q2_ALERT", "GFCOOL_FIRE_Q2_CRIT",
@@ -4221,13 +4218,15 @@ static const char *const ENV_OVERRIDES[] = {
  * with the overrides, and the ones set in any other run as ignored.
  * test_routes.py holds this list to the sources too. */
 static const char *const TEST_HOOKS[] = {
-    "GF_DATA_STATE", "GF_DEV_MARKER", "GF_GRBL_PORT", "GF_HTTP_IDLE_S", "GF_IIO_ROOT", "GF_LED_ROOT",
-    "GF_CONSENT_LINGER_S", "GF_LENS_STEP_US", "GF_NOHUNT_MARKER", "GF_PAUSE_DIR", "GF_PRESS_DEBOUNCE_MS",
-    "GF_PRESS_RES_S",
+    "GF_DATA_STATE", "GF_DEV_MARKER", "GF_GRBL_PORT", "GF_GRBL_RETURN_S", "GF_HTTP_IDLE_S", "GF_IIO_ROOT",
+    "GF_LED_ROOT", "GF_CONSENT_LINGER_S", "GF_LENS_STEP_US", "GF_NOHUNT_MARKER", "GF_PAUSE_DIR",
+    "GF_PRESS_DEBOUNCE_MS", "GF_PRESS_RES_S",
     "GF_PRESS_TIMEOUT_S", "GF_PROC_STAT", "GF_PULSE_DEV", "GF_REBOOT_FILE", "GF_RESET_HOLD_S",
-    "GF_RUN_DIR", "GF_RUN_END_GAP_MS", "GF_SLOT_LIST", "GF_SWITCH_DEV", "GF_SWITCH_WORD_FILE", "GF_SYSFS_DIR",
+    "GF_RUN_DIR", "GF_RUN_END_GAP_MS", "GF_SLOT_LIST", "GF_SWITCH_DEV", "GF_SWITCH_WORD_FILE",
     "GF_SYSFS_ROOT", "GF_USERS_REPLAY", "GF_RELEASE_HTTP", "GF_SLOT_DIR", "GF_VERSION_FILE",
     "GF_THREAD_FAIL_FILE",
+    "FORGECTRL_CURL", "FORGECTRL_EXT_INDEX_URL", "FORGECTRL_EXT_STAGE", "FORGECTRL_EXT_STATUS",
+    "FORGECTRL_FORGEEXT", "FORGECTRL_WIZ_SHOTS",
 };
 
 /* Adds a name to a notice line: 0 when the line has no room. */

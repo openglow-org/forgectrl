@@ -26,7 +26,7 @@
 #define COOL_LIMITS_JSON_MAX    256
 #define COOL_FAN_GATES_JSON_MAX 512
 #define COOL_NOTICES_N          5
-#define COOL_NOTICES_JSON_MAX   (COOL_NOTICES_N * (COOL_VERDICT_MAX + COOL_REASON_MAX + 96) + 2)
+#define COOL_NOTICES_JSON_MAX   (COOL_NOTICES_N * (COOL_VERDICT_MAX + COOL_REASON_MAX + 112) + 2)
 
 /* The scalar fields and the document's own punctuation, at their widest
  * rendering (coolfmt_test measures it; the build fails if it no longer

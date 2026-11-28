@@ -47,6 +47,7 @@
 #include "stopsig.h"
 #include "vpu_h264.h"
 #include "vpu_jpeg.h"
+#include "paths.h"
 #include "testhook.h"
 
 #include <errno.h>
@@ -96,18 +97,14 @@ static const struct camdef camdefs[2] = {
     [CAM_HEAD] = { "head", 3, 1, "head/white_led" },
 };
 
-/* The sysfs root is fixed in production; the test hook GF_SYSFS_ROOT
- * moves it in a host-test run (testhook.h), read as status.c reads it.
- * Must end with '/'. The lamp
- * paths are resolved once, by cam_engine_init, before any lamp call; an
- * unresolved path opens nothing. */
-#define GF_SYSFS "/sys/glowforge/"
+/* The lamp paths, under the sysfs root (paths.h), are resolved once, by
+ * cam_engine_init, before any lamp call; an unresolved path opens
+ * nothing. */
 static char lamp_paths[2][160];
 
 static void lamp_paths_init(void)
 {
-    const char *r = ff_test_hook("GF_SYSFS_ROOT");
-    const char *root = r ? r : GF_SYSFS;
+    const char *root = ff_sysfs_root();
     for (int i = 0; i < 2; i++)
         snprintf(lamp_paths[i], sizeof(lamp_paths[i]), "%s%s", root, camdefs[i].lamp);
 }
@@ -257,6 +254,7 @@ static struct {
      * "borrows" the mux - pauses the stream, switches, grabs one frame,
      * switches back (stream clients see a few-second freeze). */
     int             snap_pending;   /* 1 = requested, 2 = done, 3 = failed */
+    unsigned        snap_gen;       /* the request's number: a delivery answers its own */
     cam_id_t        snap_cam;
     int             snap_full;
     int             snap_quality;
@@ -657,7 +655,14 @@ static int run_read(char *out, size_t outlen, const char *fmt, ...)
         fflog(LOG_ERR, "cam: command failed: %s", cmd);
         return -1;
     }
-    snprintf(out, outlen, "%s", buf);
+    /* A line longer than the caller's buffer would be a cut name: no
+     * answer rather than a wrong one. */
+    size_t bl = strlen(buf);
+    if (bl >= outlen) {
+        fflog(LOG_ERR, "cam: the answer to %s is longer than %zu bytes", cmd, outlen - 1);
+        return -1;
+    }
+    memcpy(out, buf, bl + 1);
     return 0;
 }
 
@@ -704,20 +709,38 @@ int cam_lamp_idle_level(void)
     return LAMP_IDLE_DEFAULT;
 }
 
+/* Under eng.ctl, which keeps a capture's setup from starting between the
+ * look and the write. lamp_prev itself is eng.lock's: the worker's
+ * teardown takes and clears it under that lock alone. */
+static void lamp_apply_idle_ctl(int level)
+{
+    pthread_mutex_lock(&eng.lock);
+    int lid_capturing = eng.running && eng.cam == CAM_LID && eng.lamp_prev >= 0;
+    if (lid_capturing)
+        eng.lamp_prev = level;      /* restored at the capture's teardown */
+    pthread_mutex_unlock(&eng.lock);
+    if (!lid_capturing)
+        lamp_set(CAM_LID, level);
+    fflog(LOG_INFO, "cam: lid lamp idle level %d%s", level,
+          lid_capturing ? " (applies after the capture)" : "");
+}
+
 void cam_lamp_apply_idle(void)
 {
     int level = cam_lamp_idle_level();
     pthread_mutex_lock(&eng.ctl);
-    pthread_mutex_lock(&eng.lock);
-    int lid_capturing = eng.running && eng.cam == CAM_LID && eng.lamp_prev >= 0;
-    pthread_mutex_unlock(&eng.lock);
-    if (lid_capturing)
-        eng.lamp_prev = level;      /* restored at the capture's teardown */
-    else
-        lamp_set(CAM_LID, level);
+    lamp_apply_idle_ctl(level);
     pthread_mutex_unlock(&eng.ctl);
-    fflog(LOG_INFO, "cam: lid lamp idle level %d%s", level,
-          lid_capturing ? " (applies after the capture)" : "");
+}
+
+int cam_lamp_try_apply_idle(void)
+{
+    int level = cam_lamp_idle_level();
+    if (pthread_mutex_trylock(&eng.ctl) != 0)
+        return -1;
+    lamp_apply_idle_ctl(level);
+    pthread_mutex_unlock(&eng.ctl);
+    return 0;
 }
 
 /* --------------------------------------------------- pipeline configure */
@@ -965,9 +988,11 @@ static int jpeg_encode_rgb(const uint8_t *rgb, int w, int h, int quality,
  * any state; called by the worker on exit and by a failed start. */
 static void release_capture(void)
 {
-    /* The GPU holds imports of the capture buffers about to go away;
-     * it re-imports on the next stream frame (the encoders and their
-     * dmabufs survive, so only the raw side is redone). */
+    /* The GPU holds imports of the capture buffers about to go away: the
+     * whole GPU context goes (its programs, its imports, Mesa itself), and
+     * the next stream frame opens it again (ensure_encoders), shaders
+     * compiled anew. A snapshot's borrow releases twice, so it pays that
+     * twice. The encoders and their dmabufs survive. */
     if (gpu) {
         gpu_debayer_close(gpu);
         gpu = NULL;
@@ -993,10 +1018,12 @@ static void release_capture(void)
         close(eng.fd);
         eng.fd = -1;
     }
-    if (eng.lamp_prev >= 0) {
-        lamp_set(eng.cam, eng.lamp_prev);
-        eng.lamp_prev = -1;
-    }
+    pthread_mutex_lock(&eng.lock);
+    int prev = eng.lamp_prev;
+    eng.lamp_prev = -1;
+    pthread_mutex_unlock(&eng.lock);
+    if (prev >= 0)
+        lamp_set(eng.cam, prev);
 }
 
 /* Stop and restart the capture queue on the open node, leaving the media
@@ -1082,8 +1109,12 @@ static int start_capture(cam_id_t cam, int head_open, char *err, size_t errlen)
 
     /* Scene lighting for the duration; the previous level is restored at
      * teardown (raw register write - instant, no fade). */
-    if (sysfs_read_int(lamp_path(cam), &eng.lamp_prev))
-        eng.lamp_prev = 0;
+    int prev;
+    if (sysfs_read_int(lamp_path(cam), &prev))
+        prev = 0;
+    pthread_mutex_lock(&eng.lock);
+    eng.lamp_prev = prev;
+    pthread_mutex_unlock(&eng.lock);
     lamp_set(cam, eng.lamp_level);
 
     /* O_CLOEXEC: a controller spawned while the capture is up must not
@@ -1196,15 +1227,22 @@ static int start_capture(cam_id_t cam, int head_open, char *err, size_t errlen)
 
 /* Encode the pending snapshot request from a raw frame and deliver the
  * result (success or failure) to the waiter. `raw` is 8-bit BGGR at the
- * geometry of the profile the pipeline is running (eng.prof). */
+ * geometry of the profile the pipeline is running (eng.prof). `gen` is the
+ * request the frame was taken for: a request given up since (the
+ * requester's wait ran out, and a new one may stand) gets nothing of it,
+ * neither its options read nor its answer marked. */
 static void deliver_snap(const uint8_t *raw, uint8_t *rgb_half,
-                         uint8_t **prgb_full, size_t *prgb_full_cap)
+                         uint8_t **prgb_full, size_t *prgb_full_cap, unsigned gen)
 {
     uint8_t *jpg = NULL;
     size_t len = 0;
     int ok;
 
     pthread_mutex_lock(&eng.lock);
+    if (eng.snap_pending != 1 || eng.snap_gen != gen) {
+        pthread_mutex_unlock(&eng.lock);
+        return;
+    }
     int full = eng.snap_full;
     int q = eng.snap_quality;
     const struct sensor_profile *p = eng.prof;
@@ -1230,6 +1268,11 @@ static void deliver_snap(const uint8_t *raw, uint8_t *rgb_half,
     }
 
     pthread_mutex_lock(&eng.lock);
+    if (eng.snap_pending != 1 || eng.snap_gen != gen) {
+        pthread_mutex_unlock(&eng.lock);
+        free(jpg);
+        return;
+    }
     free(eng.snap_jpg);
     eng.snap_jpg = ok ? jpg : NULL;
     eng.snap_len = ok ? len : 0;
@@ -1239,11 +1282,12 @@ static void deliver_snap(const uint8_t *raw, uint8_t *rgb_half,
     pthread_mutex_unlock(&eng.lock);
 }
 
-/* Mark a pending snapshot failed (only if not already delivered). */
-static void fail_snap(void)
+/* Mark a pending snapshot failed (only if not already delivered, and
+ * only the request `gen`). */
+static void fail_snap(unsigned gen)
 {
     pthread_mutex_lock(&eng.lock);
-    if (eng.snap_pending == 1) {
+    if (eng.snap_pending == 1 && eng.snap_gen == gen) {
         eng.snap_pending = 3;
         pthread_cond_broadcast(&eng.snap_cv);
     }
@@ -1306,7 +1350,7 @@ static cam_frame_action_t classify(const struct v4l2_buffer *buf)
  * anything: the caller tears the borrowed pipeline down either way. */
 static int grab_one_snap(uint8_t *raw_cached, uint8_t *rgb_half,
                          uint8_t **prgb_full, size_t *prgb_full_cap,
-                         int skip)
+                         int skip, unsigned gen)
 {
     /* Enough iterations for the lamp drain, the warm-up drain, the bad
      * frames the ladder tolerates and the frames that vouch for a
@@ -1367,7 +1411,7 @@ static int grab_one_snap(uint8_t *raw_cached, uint8_t *rgb_half,
             /* This clean frame vouches for the candidate. */
             deliver_snap(prepare_raw8(eng.bufs[cand].start, raw_cached,
                                       eng.prof),
-                         rgb_half, prgb_full, prgb_full_cap);
+                         rgb_half, prgb_full, prgb_full_cap, gen);
             xioctl(eng.fd, VIDIOC_QBUF, &buf);
             rc = 0;
             break;
@@ -2112,6 +2156,7 @@ static void *worker(void *arg)
         int want_lamp = eng.stream_lamp >= 0 ? eng.stream_lamp : eng.lamp_level;
         int h264_off_now = h264_disabled;
         cam_id_t borrow_cam = eng.snap_cam;
+        unsigned snap_gen = eng.snap_gen;
         cam_id_t orig_cam = eng.home_cam;
         int idle = clients == 0 && h264c == 0 && !snap && !borrow &&
                    ts_diff(&now, &eng.last_activity) > IDLE_STOP_S;
@@ -2146,7 +2191,7 @@ static void *worker(void *arg)
             pthread_mutex_lock(&eng.lock);
             eng.snap_lid = 1;
             pthread_mutex_unlock(&eng.lock);
-            fail_snap();
+            fail_snap(snap_gen);
             continue;
         }
 
@@ -2183,12 +2228,12 @@ static void *worker(void *arg)
                     skip = LAMP_SKIP_FRAMES;
                 }
                 if (grab_one_snap(raw_cached, rgb_half, &rgb_full,
-                                  &rgb_full_cap, skip))
-                    fail_snap();
+                                  &rgb_full_cap, skip, snap_gen))
+                    fail_snap(snap_gen);
                 release_capture();
             } else {
                 fflog(LOG_ERR, "cam: borrow start failed: %s", berr);
-                fail_snap();
+                fail_snap(snap_gen);
             }
             if (start_capture(orig_cam, open_ok, berr, sizeof(berr))) {
                 fflog(LOG_ERR, "cam: restore after borrow failed: %s",
@@ -2319,7 +2364,7 @@ static void *worker(void *arg)
                 if (strm.snap.valid) {
                     deliver_snap(prepare_raw8(eng.bufs[strm.snap.idx].start,
                                               raw_cached, eng.prof),
-                                 rgb_half, &rgb_full, &rgb_full_cap);
+                                 rgb_half, &rgb_full, &rgb_full_cap, snap_gen);
                     requeue(strm.snap.idx);
                     strm.snap.valid = 0;
                     snap = 0;
@@ -2511,6 +2556,10 @@ static int ensure_engine(cam_id_t cam, int local, char *err, size_t errlen)
 void cam_engine_init(void)
 {
     lamp_paths_init();
+    /* The head lamp is lit only for a head capture: a daemon that ended
+     * during one left it at the working level, and the next capture
+     * would save and restore that level. Off at the start. */
+    lamp_set(CAM_HEAD, 0);
     /* The waits are timeouts, and timeouts never ride the wall clock on
      * this RTC-less board: the condvars wake on CLOCK_MONOTONIC. */
     pthread_condattr_t ca;
@@ -2625,7 +2674,7 @@ int cam_snapshot(cam_id_t cam, int full, int quality, int lamp, int local,
      * mux for one frame. Otherwise make the engine run on `cam`. */
     pthread_mutex_lock(&eng.lock);
     int streaming_other = eng.running && eng.home_cam != cam &&
-                          eng.clients > 0;
+                          eng.clients + eng.h264_clients > 0;
     pthread_mutex_unlock(&eng.lock);
 
     if (!streaming_other && ensure_engine(cam, local, err, errlen)) {
@@ -2635,6 +2684,7 @@ int cam_snapshot(cam_id_t cam, int full, int quality, int lamp, int local,
 
     pthread_mutex_lock(&eng.lock);
     eng.snap_pending = 1;
+    eng.snap_gen++;
     eng.snap_local = local;
     eng.snap_lid = 0;
     eng.snap_cam = cam;

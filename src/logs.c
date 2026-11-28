@@ -362,9 +362,15 @@ static int effective_get(const char *key, char *val, size_t len)
     size_t kl = strlen(key);
     while (fgets(line, sizeof(line), f)) {
         if (!strncmp(line, key, kl) && line[kl] == '=') {
-            snprintf(val, len, "%s", line + kl + 1);
-            val[strcspn(val, "\r\n")] = '\0';
-            found = 0;
+            /* A value longer than the caller's buffer is taken as absent,
+             * never cut. */
+            const char *v = line + kl + 1;
+            size_t vl = strcspn(v, "\r\n");
+            if (vl < len) {
+                memcpy(val, v, vl);
+                val[vl] = '\0';
+                found = 0;
+            }
             break;
         }
     }

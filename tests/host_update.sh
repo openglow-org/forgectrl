@@ -416,6 +416,9 @@ int ioctl(int fd, unsigned long req, ...)
     va_start(ap, req);
     void *arg = va_arg(ap, void *);
     va_end(ap);
+    /* the device's name: the switches' */
+    if (_IOC_TYPE(req) == 'E' && _IOC_NR(req) == _IOC_NR(EVIOCGNAME(0)) && _IOC_DIR(req) == _IOC_READ)
+        return snprintf(arg, _IOC_SIZE(req), "switches") + 1;
     if (_IOC_TYPE(req) == 'E' && _IOC_NR(req) == _IOC_NR(EVIOCGSW(0)) && _IOC_DIR(req) == _IOC_READ) {
         const char *wf = getenv("GF_SWITCH_WORD_FILE");
         FILE *f = wf ? fopen(wf, "r") : NULL;

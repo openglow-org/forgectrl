@@ -6,15 +6,29 @@
  *
  * live_end (wizlive.c) by inclusion, against stubs that record what it
  * does, in order. The rules: the pulse engine settles first; a session
- * that handed out its G92 origin clears it while its controller is up;
- * the lens is stepped over sysfs only with no controller and the engine
+ * that handed out its G92 origin clears it while its controller is up,
+ * and sends G92.1 only once $X is answered (an ok or an error line; an
+ * ALARM line inside the wait is passed over); the lens is stepped over sysfs only with no controller and the engine
  * idle, and a session that cannot put the lens back on its hall edge
  * leaves no marker, so the next controller holds Z unreferenced; every
  * exit hands the posture and the controller back. And the burn's press
  * prompt (gen_sample): it follows the button until the tube first lights.
  */
 #define _GNU_SOURCE
+#include <time.h>
+/* The clock $X's wait reads, faked: each scripted read costs read_cost
+ * seconds of it. */
+static double fake_now = 100.0, read_cost;
+static int fake_clock_gettime(clockid_t id, struct timespec *ts)
+{
+    (void)id;
+    ts->tv_sec = (time_t)fake_now;
+    ts->tv_nsec = (long)((fake_now - (double)ts->tv_sec) * 1e9);
+    return 0;
+}
+#define clock_gettime fake_clock_gettime
 #include "../src/wizlive.c"
+#undef clock_gettime
 
 #include <fcntl.h>
 #include <stdarg.h>
@@ -25,7 +39,7 @@ static int failures;
 
 #define CHECK(cond, name) do { \
     if (cond) printf("ok   %s\n", name); \
-    else { printf("FAIL %s\n", name); failures++; } } while (0)
+    else { printf("FAIL: %s\n", name); failures++; } } while (0)
 
 /* What live_end did, in order, and what the stubs answer. */
 static char calls[512];
@@ -53,15 +67,44 @@ int wiz_wr_attr(const char *attr, const char *val)
     note(what);
     return 0;
 }
-/* The G92 clear: a Grbl socket that answers everything. */
+/* The G92 clear: a Grbl socket that answers each read from a script (its
+ * result and the line it leaves), and every read past the script's end
+ * with 0 and no line: a socket that answers everything. What it was sent
+ * and each read go into `talk`, in order (">line" sent, "<until/timeout_s"
+ * read). */
 int wiz_grbl_connect(void) { note("g92"); return open("/dev/null", O_RDONLY | O_CLOEXEC); }
-int wiz_grbl_send(int fd, const char *line) { (void)fd; (void)line; return 0; }
+static char talk[256];
+static struct { int rc; const char *line; } script[8];
+static int script_n, script_at;
+
+static void talk_note(char kind, const char *what)
+{
+    size_t n = strlen(talk);
+    snprintf(talk + n, sizeof(talk) - n, "%s%c%s", n ? " " : "", kind, what);
+}
+
+int wiz_grbl_send(int fd, const char *line) { (void)fd; talk_note('>', line); return 0; }
 int wiz_grbl_expect(int fd, const char *until, char *out, size_t olen, int timeout_s)
 {
-    (void)fd; (void)until; (void)timeout_s;
+    (void)fd;
+    char what[48];
+    snprintf(what, sizeof(what), "%s/%d", until, timeout_s);
+    talk_note('<', what);
+    fake_now += read_cost;
+    int rc = 0;
+    const char *line = "";
+    if (script_at < script_n) {
+        rc = script[script_at].rc;
+        line = script[script_at].line;
+        script_at++;
+    }
     if (olen)
-        out[0] = '\0';
-    return 0;
+        snprintf(out, olen, "%s", line);
+    return rc;
+}
+int wiz_grbl_expect_unaborted(int fd, const char *until, char *out, size_t olen, int timeout_s)
+{
+    return wiz_grbl_expect(fd, until, out, olen, timeout_s);
 }
 void wiz_log(const char *fmt, ...)
 {
@@ -182,8 +225,52 @@ static void exit_does(const char *name, live_t L, int stop, int settle, int reho
         printf("     want: %s\n", want);
 }
 
+/* One G92 clear against a scripted socket: each answer is "+line" (the
+ * read saw what it waited for) or "-line" (it did not: an error or ALARM
+ * line, or "-" alone, nothing in its wait), NULL-ended. What it sent and
+ * read, in order, every answer taken, and its result. */
+static void clear_does(const char *name, const char *const *answers, int want_rc, const char *want)
+{
+    talk[0] = '\0';
+    script_n = script_at = 0;
+    for (; *answers && script_n < (int)(sizeof(script) / sizeof(script[0])); answers++, script_n++) {
+        script[script_n].rc = (*answers)[0] == '+' ? 0 : -1;
+        script[script_n].line = *answers + 1;
+    }
+    int rc = clear_g92();
+    char what[400];
+    snprintf(what, sizeof(what), "%s: %s, %d", name, talk, rc);
+    CHECK(!strcmp(talk, want) && rc == want_rc && script_at == script_n, what);
+    if (strcmp(talk, want) || rc != want_rc || script_at != script_n)
+        printf("     want: %s, %d (answers taken %d of %d)\n", want, want_rc, script_at, script_n);
+    script_n = script_at = 0;
+}
+
 int main(void)
 {
+    /* The G92 clear reads $X's answer before G92.1 goes out. $X with no
+     * answer in its wait: an answer still in flight, which G92.1's read
+     * would take as its own, so no G92.1, and the origin not cleared. */
+    clear_does("$X unanswered", (const char *const[]){ "+Grbl 1.1h", "-", NULL }, -1, "<Grbl/5 >$X <ok/5");
+    /* An error line answers $X: G92.1 goes out, and its own answer is the
+     * result. */
+    clear_does("$X refused", (const char *const[]){ "+Grbl 1.1h", "-error:9", "+ok", NULL }, 0,
+               "<Grbl/5 >$X <ok/5 >G92.1 <ok/5");
+    /* ok answers $X: G92.1 goes out, its refusal the result. */
+    clear_does("$X taken", (const char *const[]){ "+Grbl 1.1h", "+ok", "-error:9", NULL }, -1,
+               "<Grbl/5 >$X <ok/5 >G92.1 <ok/5");
+    /* An ALARM line pushed inside $X's wait is not its answer: the wait
+     * goes on to $X's ok, then G92.1 goes out and reads its own. */
+    clear_does("an ALARM inside $X's wait", (const char *const[]){ "+Grbl 1.1h", "-ALARM:1", "+ok", "+ok", NULL },
+               0, "<Grbl/5 >$X <ok/5 <ok/5 >G92.1 <ok/5");
+    /* The ALARM lines are passed over within the one 5 s: each read here
+     * takes 3 s, so the wait after the first ALARM has 2 s left, and the
+     * second ALARM ends it unanswered, with no G92.1. */
+    read_cost = 3.0;
+    clear_does("ALARM lines past $X's 5 s", (const char *const[]){ "+Grbl 1.1h", "-ALARM:1", "-ALARM:2", NULL }, -1,
+               "<Grbl/5 >$X <ok/5 <ok/2");
+    read_cost = 0.0;
+
     /* A burn stopped after its origin went out: the engine settles, the
      * origin is cleared while the controller is up, the controller is
      * stopped, the lens goes back on its edge, the posture and the

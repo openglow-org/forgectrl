@@ -982,17 +982,74 @@ if (PLAN.diag) STEPS = STEPS.concat([
       /* the cause back before the click: the mock refuses the Acknowledge, 409 */
       .then(function () { return walkMock('cool=live'); })
       .then(function () {
-        q('#msg-changed').textContent = '';
         ack.click();
-        return until('the refusal', function () { return q('#msg-changed').textContent; }, 5000); })
+        /* in the banner that holds the button, whatever tab is open */
+        return until('the refusal', function () { return b().textContent.indexOf('Acknowledge:') >= 0; }, 5000); })
       .then(function () {
-        if (q('#msg-changed').textContent.indexOf('the failure still stands') < 0)
-          throw new Error('the refused Acknowledge says ' + JSON.stringify(q('#msg-changed').textContent));
+        if (b().textContent.indexOf('the failure still stands') < 0)
+          throw new Error('the refused Acknowledge says ' + JSON.stringify(b().textContent));
         return walkMock('cool=ack'); })
       .then(function () { w().loadCool(); return until('the Acknowledge again', function () { return ack = b().querySelector('button'); }, 5000); })
       .then(function () {
         ack.click();
         return until('the banner gone, the Acknowledge taken', function () { return !shown('#attn-banner'); }, 5000); }); }],
+  /* The machine stops answering /status: past 8 s the page says since when
+   * and grays its cards; an answer takes both away. */
+  ['no answer from the machine: the stale banner and the gray cards, gone with the next answer', function () {
+    return walkMock('status_down=12')
+      .then(function () { return until('the stale banner', function () { return shown('#stale-banner'); }, 14000); })
+      .then(function () {
+        if (!d().body.classList.contains('ff-stale')) throw new Error('the cards are not grayed');
+        return until('the banner gone once the machine answers', function () { return !shown('#stale-banner'); }, 8000); })
+      .then(function () {
+        if (d().body.classList.contains('ff-stale')) throw new Error('the cards stay gray'); }); }],
+  /* The page's own jog watch ends at a state that is neither Jog nor Idle
+   * (a sender's job), not at the jog's own time. */
+  ['the jog watch ends when the controller leaves the jog for a job', function () {
+    return walkMock('motion_state=Run')
+      .then(function () {
+        w().JOG.active = false;
+        w().jogWatch(100);
+        return until('the watch ended under Run', function () { return !w().JOG.active; }, 3000); })
+      .then(function () { return walkMock('motion_state='); }); }],
+  /* A hidden tab polls nothing; the tab shown again polls at once. */
+  ['a hidden tab polls nothing, and polls at once when it shows again', function () {
+    var W = w(), real = W.fetch, hits = 0, hidden = true;
+    W.fetch = function (u) { if (String(u).indexOf('/status') === 0) hits++; return real.apply(this, arguments); };
+    Object.defineProperty(W.document, 'hidden', { configurable: true, get: function () { return hidden; } });
+    return sleep(3000)
+      .then(function () {
+        if (hits) throw new Error('a hidden tab polled /status ' + hits + ' times in 3 s');
+        hidden = false;
+        W.document.dispatchEvent(new W.Event('visibilitychange'));
+        /* At once: inside the event's own dispatch, not at a timer's next turn. */
+        if (!hits) throw new Error('the tab shown again polled nothing at once'); })
+      .then(function () { W.fetch = real; delete W.document.hidden; },
+            function (e) { W.fetch = real; delete W.document.hidden; throw e; }); }],
+  /* An H.264 view whose stream ends while the camera is still the lid:
+   * the retry takes the view down (its object URL revoked) and shows the
+   * MJPEG stream in its place. */
+  ['an H.264 view that ends on the lid camera is replaced by the retry, its object URL revoked', function () {
+    var W = w(), realRevoke = W.URL.revokeObjectURL, revoked = [];
+    W.URL.revokeObjectURL = function (u) { revoked.push(u); };
+    W.liveOn = true;
+    W.retries = 0;
+    W.h264Url = 'blob:walk-h264';
+    W.$('camvid').style.display = '';
+    W.$('cam').style.display = 'none';
+    W.$('cam').onerror();
+    function done() {
+      W.liveOn = false;
+      W.URL.revokeObjectURL = realRevoke;
+      W.$('cam').src = W.snapUrl();
+    }
+    return until('the MJPEG view in place of the H.264 one', function () {
+      return W.$('camvid').style.display === 'none' && W.$('cam').style.display === '' &&
+             W.$('cam').src.indexOf('/cam/stream') >= 0; }, 5000)
+      .then(function () {
+        if (revoked.indexOf('blob:walk-h264') < 0 || W.h264Url !== null)
+          throw new Error('the object URL was not revoked: ' + JSON.stringify(revoked));
+        done(); }, function (e) { done(); throw e; }); }],
   /* A motion fault that is a stepper fault the kernel holds: POST /mode
    * refuses it (not idle), so the Retry beside the controller's state
    * starts the controller instead, whose probe gives the fault its enable. */
@@ -1026,13 +1083,18 @@ if (PLAN.diag) STEPS = STEPS.concat([
         return until('the home button on again after the answer', function () { return !el('#mhome').disabled; }, 5000); })
       .then(function () { return fetch('/__walk/home?hold=0', { method: 'POST' }).then(function (r) { return r.json(); }); })
       .then(function (s) { if (s.homes !== 1) throw new Error(s.homes + ' homes in all, not one'); }); }],
-  /* Two notices, seq 1 and 3: one Dismiss takes both, so it sends the newest. */
-  ['the notices banner lists each notice, and its Dismiss takes every one shown', function () {
+  /* Three notices, seq 1 to 3, the middle one a warning that blocks
+   * nothing: each is listed, the warning in its own words with no clearing,
+   * and one Dismiss takes all three, so it sends the newest. */
+  ['the notices banner lists each notice, a warning as a warning, and its Dismiss takes every one shown', function () {
     return walkMock('cool=notice')
       .then(function () { w().loadCool(); return until('the notices', function () { return shown('#notice-banner') && q('#notice-banner a'); }, 5000); })
       .then(function () {
-        var n = q('#notice-banner').querySelectorAll('div').length;
-        if (n !== 2) throw new Error('the banner lists ' + n + ' notices, not 2');
+        var d = q('#notice-banner').querySelectorAll('div'), n = d.length;
+        if (n !== 3) throw new Error('the banner lists ' + n + ' notices, not 3');
+        var warned = d[1].textContent;
+        if (warned.indexOf('crash watch down for this session') < 0 || /cleared/.test(warned))
+          throw new Error('the warning is not shown as a warning: ' + warned);
         q('#notice-banner a').click();
         return until('the banner gone', function () { return !shown('#notice-banner'); }, 5000); })
       .then(function () { return walkMock('cool='); }); }],
@@ -1578,6 +1640,10 @@ class Walk(devserver.Handler):
                         Walk.mock.reboot_refuse = q["reboot_refuse"] == "1"
                     if "ext" in q:
                         Walk.mock.settings["ext_enabled"] = q["ext"]
+                    if "status_down" in q:
+                        Walk.mock.status_down_until = time.time() + float(q["status_down"])
+                    if "motion_state" in q:
+                        Walk.mock.motion_state = q["motion_state"] or None
                     if "revoke_fails" in q:
                         Walk.mock.revoke_fails = q["revoke_fails"] == "1"
                     if "press_refuse" in q:

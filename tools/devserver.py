@@ -443,6 +443,7 @@ SETTINGS_KEYS = (
     'log_forgeext_disk', 'log_forgeext_remote',
     'log_kernel_disk', 'log_kernel_remote',
     'log_system_disk', 'log_system_remote',
+    'log_sensors_disk', 'log_sensors_remote',
     'syslog_server', 'syslog_port', 'syslog_proto',
 )
 SECRET_KEYS = ('gf_password',)
@@ -806,6 +807,8 @@ class Mock:
         self.rel_checked = int(self.t0) - 3600
         self.dismissed = ''
         self.down_until = 0.0
+        self.status_down_until = 0.0     # GET /status unanswered until then (the walk's)
+        self.motion_state = None         # GET /motion/state's state in place of the mock's (the walk's)
         self.settings = dict.fromkeys(SETTINGS_KEYS, '')
         self.settings.update({'controller_mode': 'grbl',
                               'homing_mode': 'gfcloud'})
@@ -1428,7 +1431,7 @@ class Mock:
                 'account': {'name': w['account'], 'uid': 1000,
                             'created': '2026-09-04T20:04:00Z'} if w['account'] else {},
                 'machine': {'model': w['machine']['model'], 'tec': w['machine']['tec'],
-                            'camera': 'ov5648', 'firmware': self.version, 'build_kind': 'dev',
+                            'camera': 'ov5648', 'firmware': self.version, 'build': 'dev',
                             'head': {'hw_id': '0x3', 'serial_hash': 'K6JXB-KMRVF',
                                      'version': '0x10'}},
                 'wizards': {k: {'version': v, 'completed': '2026-09-06T13:24:00Z',
@@ -1636,13 +1639,17 @@ class Mock:
                      'verdict': 'AIRFLOW' if reason else '', 'reason': reason,
                      'at': round(now - 300) if reason else 0,
                      'cleared_at': round(now - 60) if demo == 'ack' else 0}
-        # The notice demo: two faults that cleared on their own, the newest
-        # seq 3; a dismissal takes every one up to its upto, as the daemon's.
+        # The notice demo: two faults that cleared on their own and a warning
+        # that blocks nothing between them, the newest seq 3; a dismissal
+        # takes every one up to its upto, as the daemon's.
         notices = [n for n in (
-            {'seq': 1, 'verdict': 'BUMP',
+            {'seq': 1, 'kind': 'cleared', 'verdict': 'BUMP',
              'reason': 'BUMP: head accelerometer x 140 over 132 - fire blocked, hold',
              'at': round(now - 300), 'cleared_at': round(now - 290), 'times': 2},
-            {'seq': 3, 'verdict': 'SENSOR',
+            {'seq': 2, 'kind': 'warning', 'verdict': '',
+             'reason': 'head accelerometer stopped answering - crash watch down for this session',
+             'at': round(now - 200), 'cleared_at': 0, 'times': 1},
+            {'seq': 3, 'kind': 'cleared', 'verdict': 'SENSOR',
              'reason': 'SENSOR: coolant sensors unreadable for 2 s - fire blocked, hold, heater off',
              'at': round(now - 120), 'cleared_at': round(now - 117), 'times': 1})
             if n['seq'] > self.notices_seen] if demo == 'notice' else []
@@ -1716,14 +1723,13 @@ class Mock:
         if not text:
             return {'name': name, 'size': 0, 'offset': 0, 'text': '',
                     'truncated': False, 'exists': False}
+        # offset is the file's size, as logs.c gives it: where the next
+        # incremental read starts
         if frm >= 0:
             chunk = text[frm:]
-            off = frm
         else:
-            parts = text.splitlines(True)[-lines:]
-            chunk = ''.join(parts)
-            off = len(text) - len(chunk)
-        return {'name': name, 'size': len(text), 'offset': off,
+            chunk = ''.join(text.splitlines(True)[-lines:])
+        return {'name': name, 'size': len(text), 'offset': len(text),
                 'text': chunk, 'truncated': False, 'exists': True}
 
     def _export_targz(self):
@@ -1789,7 +1795,8 @@ class Mock:
         ('GET', '/cam/stream'): 'camera', ('GET', '/cam/h264'): 'camera',
         ('GET', '/cam/snapshot'): 'camera', ('GET', '/cam/status'): 'camera.any',
         ('POST', '/motion/jog'): 'motion.jog', ('POST', '/motion/cancel'): 'motion.jog',
-        ('GET', '/motion/sender'): 'motion.jog', ('POST', '/motion/sender'): 'motion.jog',
+        ('GET', '/motion/sender'): 'host', ('POST', '/motion/sender'): 'host',
+        ('POST', '/button/ask'): 'motion.jog',
         ('POST', '/job'): 'motion.job', ('POST', '/job/abort'): 'motion.job',
     }
 
@@ -2833,6 +2840,8 @@ class Mock:
             if path == '/settings':
                 return J(200, self.settings_reply())
             if path == '/status':
+                if time.time() < self.status_down_until:
+                    return T(503, 'mock: no answer')
                 return J(200, self.status_reply())
             if path == '/mode':
                 return J(200, self.mode_reply())
@@ -2850,7 +2859,7 @@ class Mock:
                     return T(409, 'the GRBL controller is not running')
                 st = self.status
                 return J(200, {
-                    'state': 'Alarm' if st['motors_released'] else 'Idle',
+                    'state': self.motion_state or ('Alarm' if st['motors_released'] else 'Idle'),
                     'sender': False, 'port_jog': False,
                     'released': st['motors_released'],
                     'mpos': [st['pos']['x'], st['pos']['y'], st['pos']['z']],
@@ -3042,20 +3051,6 @@ class Mock:
             self.rep_mode = mode
             return J(200, {'ok': True})
 
-        # The quiet hold for a listening (the bench tools): every fan off,
-        # with pump=1 the pump and the TEC too; idle machine only.
-        if path == '/cool/attention/ack':
-            if self.cool_demo == 'live':
-                return T(409, 'the failure still stands')
-            if self.cool_demo == 'ack':
-                self.cool_demo = ''
-            return J(200, {'acknowledged': True})
-        if path == '/cool/notices/dismiss':
-            upto = form.get('upto')
-            n = (1 << 32) if upto is None else int(upto) if upto.isdigit() else 0
-            self.notices_seen = max(self.notices_seen, n)
-            return J(200, {'dismissed': True})
-
         # The panel's consent (main.c, cb_button_reserve): one hold dialog
         # registers what its press is for (for=<kind> and the parameters its
         # action carries) under the caller's own name (id), each renewal good
@@ -3101,16 +3096,6 @@ class Mock:
             return J(200, {'reserved': reserved, 'ready': bool(in_force and not pressed), 'pressed': pressed,
                            'waits': waits or ''})
 
-        if path == '/cool/quiet':
-            on = form.get('on')
-            pump = form.get('pump')
-            if on not in ('0', '1'):
-                return T(400, 'on must be 0 or 1')
-            if pump is not None and pump not in ('0', '1'):
-                return T(400, 'pump must be 0 or 1')
-            self.quiet_hold = on == '1'
-            return J(200, {'quiet_hold': self.quiet_hold})
-
         if path == '/login':
             w = self.wiz
             if w['account'] and form.get('name') == w['account'] and \
@@ -3124,6 +3109,29 @@ class Mock:
 
         if not self._authorized(headers, q):
             return J(403, {'error': 'authentication required'})
+
+        if path == '/cool/attention/ack':
+            if self.cool_demo == 'live':
+                return T(409, 'the failure still stands')
+            if self.cool_demo == 'ack':
+                self.cool_demo = ''
+            return J(200, {'acknowledged': True})
+        if path == '/cool/notices/dismiss':
+            upto = form.get('upto')
+            n = (1 << 32) if upto is None else int(upto) if upto.isdigit() else 0
+            self.notices_seen = max(self.notices_seen, n)
+            return J(200, {'dismissed': True})
+        # The quiet hold for a listening (the bench tools): every fan off,
+        # with pump=1 the pump and the TEC too; idle machine only.
+        if path == '/cool/quiet':
+            on = form.get('on')
+            pump = form.get('pump')
+            if on not in ('0', '1'):
+                return T(400, 'on must be 0 or 1')
+            if pump is not None and pump not in ('0', '1'):
+                return T(400, 'pump must be 0 or 1')
+            self.quiet_hold = on == '1'
+            return J(200, {'quiet_hold': self.quiet_hold})
 
         if path.startswith('/wiz/') or path in ('/system/ssh', '/system/camera-key') or \
                 path == '/restore/factory-return':

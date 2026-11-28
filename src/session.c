@@ -298,6 +298,7 @@ int session_from_cookie(const char *cookie, char *out, size_t len)
 
 void session_cookie_set(const char *id, char *out, size_t len)
 {
+    /* Set once, at the login: a browser's session ends 12 h after it, however active. */
     snprintf(out, len, SESSION_COOKIE "=%s; Path=/; HttpOnly; Secure; "
              "SameSite=Strict; Max-Age=%d", id, SESSION_IDLE_S);
 }

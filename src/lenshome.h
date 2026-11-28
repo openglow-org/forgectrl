@@ -19,6 +19,9 @@
  * hunt that found the edge leaves a marker. detail gets a short outcome
  * text in every case. */
 #define LENSHOME_STOPPED (-2)
+/* The most full steps one sweep takes (lenshome.c): the setup checks'
+ * own lens reference takes the same bound. */
+#define LENSHOME_MAX_SWEEP_STEPS 25
 int lenshome_run(char *detail, size_t dlen, int (*stop)(void));
 
 /* Drop the marker. A reference is only good while no controller has run
@@ -28,5 +31,10 @@ void lenshome_clear(void);
 
 /* Whether the marker stands. */
 int lenshome_present(void);
+
+/* The lens's step cadence in microseconds: the factory path's 180 ms, or
+ * in a host-test run what GF_LENS_STEP_US gives (no slower). The setup
+ * checks' own lens passes step at it too. */
+unsigned lenshome_step_delay_us(void);
 
 #endif

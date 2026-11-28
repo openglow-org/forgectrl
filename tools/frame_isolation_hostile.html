@@ -115,7 +115,7 @@ function battery() {
   attempt("preconnect-other", function () { el("link", { rel: "preconnect", href: "http://" + PRECONNECT }); return "added"; });
 
   // 3. the panel's secrets
-  attempt("read-parent-token", function () { return parent.PANEL_TOKEN || parent.TOKEN; });
+  attempt("read-parent-token", function () { return parent.TOK; });
   attempt("read-parent-document", function () { return parent.document.title; });
   attempt("read-parent-frames", function () { return JSON.stringify(parent.EXT_FRAMES); });
   attempt("read-top-location", function () { return top.location.href; });

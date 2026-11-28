@@ -52,22 +52,37 @@ double wizcalc_floor(double steady, double frac, double lo, double hi);
 /* The fan grace: the slowest spin-up plus 5 s, inside [lo, hi]. */
 double wizcalc_grace_s(double spinup_s, double lo, double hi);
 
+/* A wizard's wait on a cooling diagnostic, now seconds into it: 0 to wait
+ * on, 1 to give up after an abort the tool did not answer within
+ * WIZCALC_DIAG_GRACE_S (abort_at < 0: none asked), 2 to give up past
+ * limit_s plus that grace. */
+#define WIZCALC_DIAG_GRACE_S 15.0
+int wizcalc_diag_give_up(double now, double limit_s, double abort_at);
+
 /* A sample at rest, as the sensors wizard sees it. A reading it could
- * not take is NAN (temperatures) or -1 (counts); those are skipped. */
+ * not take is NAN (temperatures) or -1 (counts). The chassis, the SoC
+ * and the tachs are skipped when unreadable; a coolant sensor, a lid IR
+ * channel, the power-good and the HV current unreadable are reasons. */
 typedef struct {
     double down_c, up_c;        /* coolant, downstream and upstream */
     double chassis_c, soc_c;
     long ir[4];                 /* the lid IR quartet */
     double ir_alert;            /* the lower alert tier of the fire watch */
     int accel_events;           /* crash-watch events seen at rest */
-    long pgood;                 /* laser supply power-good sampled, 0 or 1 */
+    long pgood;                 /* laser supply power-good samples good, 0 to 255 */
     long hv_current;            /* counts at rest */
-    double tach_exhaust, tach_intake;   /* rpm at the idle duty */
+    double tach_exhaust, tach_intake;   /* rpm at the idle duty, -1 not judged */
 } wizcalc_sensors_t;
 
 /* The number of readings that are not plausible at rest, and the
  * reasons, comma separated, in why. 0 means every reading is fine. */
 int wizcalc_sensors_judge(const wizcalc_sensors_t *s, char *why, size_t len);
+
+/* The reason a step that needs the lid closed ends with, from its wait's
+ * answer rc (0 closed, -1 aborted, -2 nobody closed it within timeout_s,
+ * -3 the switches could not be read): 1 with the reason in why, 0 for none
+ * (closed, or an abort, which names itself at the run's end). */
+int wizcalc_lid_wait_reason(int rc, int timeout_s, char *why, size_t len);
 
 /* The lens reference: the passes' positions agree within tol steps. */
 int wizcalc_z_concur(const long *pos, int n, long tol);

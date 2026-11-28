@@ -158,6 +158,29 @@ def fork_calls():
     return calls
 
 
+def inherited_closes():
+    """Each function of src/ that closes a child's inherited descriptors
+    with the shared helper (stopsig.c), as file:function, with whether its
+    ceiling is read by stopsig_fd_ceiling() before its fork and the close
+    comes after the fork and before the child's exec."""
+    found = {}
+    for name in sorted(os.listdir(os.path.join(ROOT, 'src'))):
+        if not name.endswith('.c') or name == 'stopsig.c':
+            continue
+        src = NOT_CODE.sub(' ', read(os.path.join('src', name)))
+        for m in re.finditer(r'^(?:static\s+)?[\w\s\*]+?\b(\w+)\([^;{]*\)\s*\{(.*?)^\}', src, re.S | re.M):
+            body = m.group(2)
+            close = re.search(r'\bstopsig_close_inherited\((\w+)\)', body)
+            if not close:
+                continue
+            fork = body.find('stopsig_fork()')
+            ceil = re.search(r'\b' + close.group(1) + r'\s*=\s*stopsig_fd_ceiling\(\)', body)
+            ex = re.search(r'\bexec\w*\(', body[close.end():])
+            found['%s:%s' % (name, m.group(1))] = bool(
+                ceil and 0 <= ceil.start() < fork < close.start() and ex)
+    return found
+
+
 class RouteTest(unittest.TestCase):
     def test_every_panel_route_is_registered(self):
         registered = {p for _, p, _ in routes()[0]}
@@ -186,6 +209,44 @@ class RouteTest(unittest.TestCase):
         self.assertEqual(ds.PAGE_HEADERS['Content-Security-Policy'], policy)
         self.assertEqual((ds.CSS_FILES, ds.JS_FILES), (tuple(index.group(1).split()), tuple(index.group(2).split())))
 
+    def test_a_read_only_route_reads(self):
+        """A row the table serves to the LAN over plain HTTP (read_only 1)
+        is guarded as a read, and nothing in its callback is a write's
+        guard; every other row's callback has a guard of its own."""
+        table = re.search(r'struct route routes\[\] = \{(.*?)\n    \};', read('src/main.c'), re.S).group(1)
+        rows = re.findall(r'\{\s*"(GET|POST)",\s*"([^"]+)",\s*(\w+),\s*[^,{}]+,\s*([01]),', table)
+        src = ''.join(read(os.path.join('src', n)) for n in sorted(os.listdir(os.path.join(ROOT, 'src')))
+                      if n.endswith('.c'))
+        bad = []
+        for method, path, cb, ro in rows:
+            m = re.search(r'\nint %s\(const struct _u_request[^{]*\{(.*?)\n\}|\nstatic int %s\(const struct '
+                          r'_u_request[^{]*\{(.*?)\n\}' % (cb, cb), src, re.S)
+            if not m:
+                continue
+            body = m.group(1) or m.group(2)
+            writes = re.search(r'\bauth_write_(ok|permitted)\(', body)
+            guarded = re.search(r'\b\w+_ok\(req, res\)|\bredirect_login\(', body)
+            # The certificate is public: a browser reads it before it can
+            # trust the machine (its origin is still checked).
+            public = path in ('/cert', '/cert.pem')
+            if ro == '1' and (writes or not (public or re.search(r'\bauth_read_ok\(', body))):
+                bad.append('%s %s (%s): read_only, %s' % (method, path, cb,
+                                                          'a write guard' if writes else 'no read guard'))
+            if not guarded:
+                bad.append('%s %s (%s): no guard' % (method, path, cb))
+        self.assertEqual(bad, [])
+
+    def test_the_mocks_settings_are_the_daemons(self):
+        defs = re.search(r'\} setting_defs\[\] = \{(.*?)\n\};', read('src/main.c'), re.S).group(1)
+        keys = re.findall(r'\{ "([a-z0-9_]+)",', defs)
+        self.assertTrue(keys)
+        self.assertEqual(sorted(devserver().SETTINGS_KEYS), sorted(keys))
+
+    def test_the_mocks_route_capabilities_are_the_daemons(self):
+        rows, _ = routes()
+        caps = {(m, p): c for m, p, c in rows if c}
+        self.assertEqual(devserver().Mock.ROUTE_CAPS, caps)
+
     def test_the_panels_retry_text_is_the_daemons_refusal_text(self):
         text = daemon_refusal_text()
         self.assertEqual(panel_retry_text(), text)
@@ -210,6 +271,13 @@ class RouteTest(unittest.TestCase):
 
     def test_every_fork_is_the_stop_signal_helpers(self):
         self.assertEqual(fork_calls(), {'stopsig.c': 1})
+
+    def test_both_program_children_close_what_they_inherit(self):
+        # The package routes' spawn (extpkg_test drives the helper through
+        # it) and sshd's init: each child closes the daemon's descriptors
+        # with the shared helper before its exec, up to the ceiling read
+        # before its fork.
+        self.assertEqual(inherited_closes(), {'extpkg.c:spawn': True, 'main.c:ssh_init': True})
 
 
 if __name__ == '__main__':

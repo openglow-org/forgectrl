@@ -642,7 +642,9 @@ expect 200 "$(curl -s -D "$T/page.h" -o "$T/page.html" -w '%{http_code}' "$URL/"
 tr -d '\r' < "$T/page.h" | grep -qix "content-security-policy: frame-src 'none'; frame-ancestors 'self'" \
     && ok "its Content-Security-Policy is frame-src 'none'; frame-ancestors 'self'" \
     || bad "its Content-Security-Policy is '$(tr -d '\r' < "$T/page.h" | grep -i '^content-security-policy')'"
-grep -qF "$TOKEN" "$T/page.html" && ok "the page carries the panel token" || bad "the page lacks the panel token"
+# where the panel's writes read it (TOK, panel.js), and no placeholder left
+grep -qF "var TOK = '$TOKEN'" "$T/page.html" && ! grep -qF "__FFTOKEN__" "$T/page.html" \
+    && ok "the page carries the panel token as TOK, no placeholder left" || bad "the page lacks TOK's token, or keeps a placeholder"
 grep -q -e '<link ' -e '<script src=' "$T/page.html" && bad "the page references an external asset" \
     || ok "no external link or script"
 for want in data-bs-theme 'id="savebar"'; do
@@ -938,10 +940,13 @@ live() { [ "$(coolv 'int(d["attention"]["live"])')" = 1 ]; }
 until_ok 25 live || bad "SENSOR is not live with no coolant channel: $(cat "$T/cool.json")"
 code=$(post /cool/attention/ack "$TOKEN")
 expect "409|the failure still stands" "$code|$(cat "$T/body")" "POST /cool/attention/ack while SENSOR stands is 409"
-# The channels readable (694 counts, 22.8 C): SENSOR clears at idle, so it
-# leaves a notice and nothing waits for the Acknowledge.
+# An event stream open across the verdict's change below.
+curl -s -N -m 30 --interface 127.0.0.6 -o "$T/ev.cool" "$URL/events" &
+EVS="$EVS $!"
+# The channels readable (694 and 700 counts, near 22.8 C): SENSOR clears at
+# idle, so it leaves a notice and nothing waits for the Acknowledge.
 echo 694 > "$SYS/pic/water_temp_1"
-echo 694 > "$SYS/pic/water_temp_2"
+echo 700 > "$SYS/pic/water_temp_2"
 noticed() { [ "$(coolv 'int(not d["attention"]["live"] and len(d["notices"]) == 1)')" = 1 ]; }
 until_ok 50 noticed || bad "SENSOR did not clear into one notice: $(cat "$T/cool.json")"
 SEQ=$(coolv 'd["notices"][0]["seq"]')
@@ -951,7 +956,41 @@ expect "200|1" "$(post /cool/notices/dismiss "$TOKEN" -d upto=$((SEQ - 1)))|$(co
     "a dismissal up to the seq before the notice's leaves it"
 expect "200|0" "$(post /cool/notices/dismiss "$TOKEN")|$(coolv 'len(d["notices"])')" \
     "a dismissal with no upto takes every notice"
+# The stream's cooling fields are the engine's: its cooling.verdict event
+# at SENSOR's clearing, and the telemetry tick after it (10 s from the
+# stream's start), match GET /cool/status field by field.
+until_ok 100 grep -qs '^event: telemetry.tick' "$T/ev.cool" || bad "the stream carried no telemetry tick: $(tail -c 300 "$T/ev.cool")"
+coolv 1 > /dev/null
+expect "OK|True|True" "$(python3 -c 'import json, sys
+ev, data = {}, None
+for line in open(sys.argv[1]):
+    if line.startswith("event: "):
+        name = line[7:].strip()
+    elif line.startswith("data: "):
+        ev.setdefault(name, []).append(json.loads(line[6:]))
+st = json.load(open(sys.argv[2]))
+v, t = ev["cooling.verdict"][-1], ev["telemetry.tick"][-1]
+f = lambda c: "%.1f" % c
+print("%s|%s|%s" % (v["verdict"], v == {"verdict": st["verdict"], "fire_ok": st["fire_ok"]},
+      (t["phase"], t["verdict"], t["fire_ok"], f(t["down_c"]), f(t["up_c"])) ==
+      (st["phase"], st["verdict"], st["fire_ok"], f(st["down_c"]), f(st["up_c"])) and t["down_c"] != t["up_c"]))' \
+    "$T/ev.cool" "$T/cool.json" 2>&1)" \
+    "the event stream's verdict, fire_ok, phase and two temperatures are the engine's, across a verdict change"
 rm -f "$SYS/pic/water_temp_1" "$SYS/pic/water_temp_2"
+# And back to SENSOR, where the hold stands and fire is blocked: the
+# stream's cooling.verdict event carries GET /cool/status's fire_ok.
+until_ok 50 live || bad "SENSOR did not come back with no coolant channel: $(cat "$T/cool.json")"
+lastv() { python3 -c 'import json, sys
+ev, name = [], None
+for line in open(sys.argv[1]):
+    if line.startswith("event: "):
+        name = line[7:].strip()
+    elif line.startswith("data: ") and name == "cooling.verdict":
+        ev.append(json.loads(line[6:]))
+print(json.dumps(ev[-1], sort_keys=True) if ev else "")' "$T/ev.cool" 2>&1; }
+until_ok 25 eval 'lastv | grep -q "\"SENSOR\""' || bad "the stream carried no SENSOR verdict: $(tail -c 300 "$T/ev.cool")"
+expect "$(coolv 'json.dumps({"fire_ok": d["fire_ok"], "verdict": d["verdict"]}, sort_keys=True) + "|" + str(d["hold"] != d["fire_ok"])')" \
+    "$(lastv)|True" "at SENSOR (the hold on, fire blocked) the stream's verdict and fire_ok are the engine's"
 
 echo "== the button held as proof of an operator, and the jobs that would take the hold"
 # The daemon again, with the machine button to hold: the switch device is
@@ -1016,6 +1055,9 @@ int ioctl(int fd, unsigned long req, ...)
     va_start(ap, req);
     void *arg = va_arg(ap, void *);
     va_end(ap);
+    /* the device's name: the switches' */
+    if (_IOC_TYPE(req) == 'E' && _IOC_NR(req) == _IOC_NR(EVIOCGNAME(0)) && _IOC_DIR(req) == _IOC_READ)
+        return snprintf(arg, _IOC_SIZE(req), "switches") + 1;
     if (_IOC_TYPE(req) == 'E' && _IOC_NR(req) == _IOC_NR(EVIOCGSW(0)) && _IOC_DIR(req) == _IOC_READ) {
         const char *wf = getenv("GF_SWITCH_WORD_FILE");
         FILE *f = wf ? fopen(wf, "r") : NULL;
@@ -1107,6 +1149,8 @@ expect "409|$WAITS" "$(post /ext/install "$TOKEN")|$(cat "$T/body")" "POST /ext/
 expect "409|$WAITS" "$(getfuse)|$(cat "$T/body")" "GET /fuse-identity under an armed job: 409, a job waits"
 expect "409|$WAITS" "$(post /wiz/advisories/press "$TOKEN")|$(jv 'd.get("error")')" \
     "the Setup page's press under an armed job: 409, a job waits"
+expect 409 "$(curl -s -o /dev/null -w '%{http_code}' -H "X-ForgeFIRM-Token: $TOKEN" "$URL/cam/stream?cam=lid&background=1")" \
+    "a program's camera stream (background=1) under an armed job: 409"
 armed 0
 # A GRBL job paused with its window closed: the controller's state file says so.
 gstate Hold
@@ -1545,6 +1589,8 @@ gstate Idle arming
 expect "409|$WAITS" "$(ask $PKG)|$(cat "$T/body")" "an ask while a job waits for its press: 409, a job waits"
 gstate Idle
 armed 1
+until_ok 10 grep -qs '^event: job.armed' "$T/ev.plain" && ok "the window's opening is on the event stream (job.armed)" \
+    || bad "the stream shows no job.armed: $(tail -c 300 "$T/ev.plain")"
 expect "409|$WAITS" "$(ask $PKG)|$(cat "$T/body")" "an ask inside an armed window: 409, a job waits"
 armed 0
 expect False "$(vreserved)" "neither refused ask reserved anything"

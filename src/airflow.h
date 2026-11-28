@@ -36,6 +36,7 @@ typedef enum {
     Air_Tripped      /* latched until airflow_reset() */
 } airflow_state_t;
 
+/* In a row: one reading at the floor clears the count, so a fan under it on two ticks of every three never trips. */
 #define AIRFLOW_DEBOUNCE_TICKS 3
 
 typedef struct {

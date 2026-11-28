@@ -98,7 +98,7 @@
  *      stepper fault by what
  *      the kernel holds; a third move stopped under an opening with no
  *      whole move between is a motion fault, an opening before a move not
- *      ending the count; a check's probe under the lever's hold moves
+ *      ending the count, a move stopped under the lever counting as one; a check's probe under the lever's hold moves
  *      nothing; the daemon's shutdown ends the sweep; switches that stop
  *      answering during the probe's lens hunt end it and the probe waits,
  *      the broker held until the sweep has ended; a standby does not take
@@ -142,6 +142,7 @@
  */
 #define _GNU_SOURCE
 #define GF_SYSFS  "super-test/sys/"
+#define KERNEL_TAINTED "super-test/tainted"
 #define PULSE_DEV "super-test/dev/glowforge"
 #define clock_gettime fake_clock_gettime
 #define usleep fake_usleep
@@ -288,11 +289,13 @@ static int nkills;
 static long kill_stop[64], kill_latch[64];  /* cnc/stop and cnc/laser_latch as each signal found them */
 static int kill_thrun[64];              /* ...and whether the lifecycle thread was still to run (W) */
 static int crit_logs;                   /* the safing failures named (fflog at LOG_CRIT) */
-static char crit_named[64];             /* ...the write each names, in order: S cnc/stop, L cnc/laser_latch, ? another */
+static char crit_named[64];             /* ...the write each follows, in order: S cnc/stop, L cnc/laser_latch, ? another */
+static char last_refused = '?';         /* the safing write last refused at its open: S, L, or ? none since a notice */
 static int kill_crit[64];               /* ...as each signal found them */
 static int reap_crit = -1;              /* ...as waitpid reported the death (-1: not yet) */
 static long reap_streaming = -1;        /* cnc/streaming as waitpid reported the death (G) */
 static int ctl_term_ignored;            /* the controller stays past SIGTERM; SIGKILL ends it (G) */
+static int ctl_unkillable;              /* SIGKILLs the controller outlives (G: a wait in the kernel) */
 static int ctl_unlocks_late;            /* ...and before the SIGKILL lands it opens the latch again (G) */
 static double fork_at = -1.0;           /* the fake clock at the last controller fork (Q) */
 static double stop_at = -1.0;           /* ...and at the last cnc/stop write (Q) */
@@ -403,15 +406,21 @@ int fake_open(const char *path, int flags, ...)
              * the stop in it (EPERM). */
             put("cnc/state", "fault\n");
             errno = EPERM;
+            last_refused = 'S';
             return -1;
         }
         if (stop_eperm) {
             errno = EPERM;
+            last_refused = 'S';
             return -1;
         }
         stop_at = fake_now;
     }
-    return openat(AT_FDCWD, path, flags, mode);
+    int fd = openat(AT_FDCWD, path, flags, mode);
+    /* A notice is classed by the write refused before it, not by its words. */
+    if (fd < 0 && (flags & O_WRONLY) && (names(path, "cnc/stop") || names(path, "cnc/laser_latch")))
+        last_refused = names(path, "cnc/stop") ? 'S' : 'L';
+    return fd;
 }
 
 static int death_polls;                 /* the dying controller takes this many polls to exit (W) */
@@ -467,7 +476,9 @@ int fake_kill(pid_t pid, int sig)
     nkills++;
     /* SIGTERM to the child: it dies, the next waitpid finds it. One that
      * stays past SIGTERM dies at the SIGKILL. */
-    if (pid > 0 && (sig == SIGKILL || (sig == SIGTERM && !ctl_term_ignored)))
+    if (pid > 0 && sig == SIGKILL && ctl_unkillable > 0)
+        ctl_unkillable--;               /* waits in the kernel, where no signal reaches it */
+    else if (pid > 0 && (sig == SIGKILL || (sig == SIGTERM && !ctl_term_ignored)))
         death_pid = pid;
     return 0;
 }
@@ -551,6 +562,15 @@ int fake_flock(int fd, int op)
     (void)fd;
     (void)op;
     return flock_fails ? -1 : 0;
+}
+
+/* Case G's bound on its stops. */
+static void stop_never_ended(int sig)
+{
+    (void)sig;
+    static const char msg[] = "  FAIL: G: the stop never ended\n";
+    (void)!write(1, msg, sizeof(msg) - 1);
+    _exit(1);
 }
 
 int fake_execle(const char *path, const char *arg, ...)
@@ -670,8 +690,8 @@ void fflog(int prio, const char *fmt, ...)
     va_end(ap);
     if (prio == LOG_CRIT) {
         if (crit_logs < (int)sizeof(crit_named) - 1)
-            crit_named[crit_logs] = strstr(last_log, " cnc/stop ") ? 'S'
-                                  : strstr(last_log, " cnc/laser_latch ") ? 'L' : '?';
+            crit_named[crit_logs] = last_refused;
+        last_refused = '?';
         crit_logs++;
     }
     warn_logs += prio == LOG_WARNING;
@@ -686,6 +706,7 @@ static void crit_reset(void)
 {
     crit_logs = 0;
     memset(crit_named, 0, sizeof(crit_named));
+    last_refused = '?';
     reap_crit = -1;
 }
 
@@ -780,7 +801,22 @@ int lenshome_run(char *detail, size_t dlen, int (*stop)(void))
     return lens_rc;
 }
 void cam_lamp_apply_idle(void) { }
-int setup_gate_open(char *why, size_t len) { if (len) why[0] = '\0'; return 1; }
+static int lamp_busy, lamp_tries, lamp_applied;     /* the camera control lock held (FC lamp case) */
+int cam_lamp_try_apply_idle(void)
+{
+    lamp_tries++;
+    if (lamp_busy)
+        return -1;
+    lamp_applied++;
+    return 0;
+}
+static int gate_closed;                 /* the setup gate closes (A: over a running controller) */
+int setup_gate_open(char *why, size_t len)
+{
+    if (len)
+        snprintf(why, len, "%s", gate_closed ? "an advisory changed" : "");
+    return !gate_closed;
+}
 static int dev_image;                   /* the image carries the dev marker (M) */
 int auth_dev_image(void) { return dev_image; }
 int diag_running(void) { return 0; }
@@ -803,6 +839,16 @@ int settings_set(const char *key, const char *val)
 }
 
 /* --- the fake tree ---------------------------------------------------- */
+
+/* The kernel's taint mask as /proc gives it (the oops cases). */
+static void put_tainted(const char *v)
+{
+    FILE *f = fopen(KERNEL_TAINTED, "w");
+    if (f) {
+        fputs(v, f);
+        fclose(f);
+    }
+}
 
 static void put(const char *attr, const char *v)
 {
@@ -1113,6 +1159,22 @@ int main(void)
           "then takes the live-feed declaration down, behind the pair");
     CHECK(engine_stops == 1, "and tells the engine its reporter is gone");
     CHECK(strstr(last_log, "respawn in") != NULL, "the respawn is armed");
+    bring_up();
+    gate_closed = 1;                    /* the setup gate closes over the running controller */
+    machine_idle = 0;
+    tick();
+    CHECK(child_pid > 0, "a gate that closes under a busy machine leaves its controller running");
+    machine_idle = 1;
+    tick();
+    CHECK(child_pid == 0 && gated, "and stops it once the machine is idle");
+    gate_closed = 0;
+    tick();
+    bring_up();
+    put("cnc/state", "disabled\n");     /* a disable by hand since the probe passed */
+    die(0x0900);
+    CHECK(run_until_spawned(5.0) && probes == 2,
+          "a kernel left disabled under a dead controller: the probe runs again before the respawn");
+    put("cnc/state", "idle\n");
 
     printf("B. the homing runner is ended before the respawn\n");
     bring_up();
@@ -1259,8 +1321,8 @@ int main(void)
     int stop_rc = -2;
     pthread_t th_stop;
     pthread_create(&th_stop, NULL, stop_thread, &stop_rc);
-    {
-        struct timespec ts = { 0, 30000000 };
+    for (int i = 0; i < 2000 && !(probe_abort == 1 && get_long("cnc/stop") == 1); i++) {
+        struct timespec ts = { 0, 1000000 };
         nanosleep(&ts, NULL);           /* the lever is waiting on the probe */
     }
     CHECK(probe_abort == 1 && get_long("cnc/stop") == 1, "the lever asked the probe to end and stopped motion");
@@ -1287,6 +1349,10 @@ int main(void)
     unlink(GF_SYSFS "cnc/laser_latch");
     crit_reset();
     unlink_on_kill = "cnc/stop";        /* the stop attribute goes at the first signal */
+    /* The stops below end on their own: one that never ends fails the
+     * case in its own words, not in CI's timeout. */
+    signal(SIGALRM, stop_never_ended);
+    alarm(10);
     pthread_mutex_lock(&mu);
     suspended = 1;
     stop_locked();
@@ -1320,6 +1386,21 @@ int main(void)
           "down before its reap");
     CHECK(stream_seen_stop == 1 && stream_seen_latch == 1,
           "the kill's live-feed write comes behind its own safing pair");
+    bring_up();
+    ctl_term_ignored = 1;
+    ctl_unkillable = 4;                 /* two escalations, each a kill to the group and to the pid */
+    put_tainted("128\n");               /* after an oops: TAINT_DIE */
+    logs[0] = '\0';
+    pthread_mutex_lock(&mu);
+    suspended = 1;
+    stop_locked();
+    pthread_mutex_unlock(&mu);
+    ctl_term_ignored = 0;
+    alarm(0);
+    signal(SIGALRM, SIG_DFL);
+    CHECK(child_pid == 0 && strstr(logs, "outlived SIGKILL") && strstr(logs, "restarts"),
+          "a controller that outlives SIGKILL is said once, the oops named, and the kills go on");
+    put_tainted("0\n");
 
     printf("H. the broker fails closed\n");
     reset_state();
@@ -1443,7 +1524,24 @@ int main(void)
         machine_idle = 0;
         CHECK(super_mode_switch("grbl", NULL, err, sizeof(err)) == -1 && !strcmp(err, "machine is not idle"),
               "with the lease given back the switch reaches the idle check again");
+        /* A settings write that leaves cloud mode switches a running
+         * cloud client out as POST /mode does, refused with it; with
+         * nothing running the selection alone becomes GRBL. */
+        pthread_mutex_lock(&mu);
+        want = Ctl_Cloud;
+        pthread_mutex_unlock(&mu);
+        CHECK(super_mode_leave_cloud(err, sizeof(err)) == -1 && !strcmp(err, "machine is not idle") &&
+              want == Ctl_Cloud, "leaving cloud under a running controller is the switch, refused with it");
         machine_idle = 1;
+        pthread_mutex_lock(&mu);
+        pid_t was = child_pid;
+        child_pid = 0;
+        pthread_mutex_unlock(&mu);
+        CHECK(super_mode_leave_cloud(err, sizeof(err)) == 0 && want == Ctl_Grbl,
+              "leaving cloud with no controller running selects GRBL");
+        pthread_mutex_lock(&mu);
+        child_pid = was;
+        pthread_mutex_unlock(&mu);
     }
 
     printf("L. the report channel is the running controller's alone\n");
@@ -1992,6 +2090,18 @@ int main(void)
         int r3 = super_probe_motion(d, sizeof(d)), r4 = super_probe_motion(d, sizeof(d));
         CHECK(r1 == 3 && r2 == 3 && r3 == 1 && r4 == 3 && !super_motion_fault(),
               "a move that ran whole ends the count: the stop after it is the first again");
+    }
+    reset_state();
+    {
+        static const int lever[] = { -7, -7, -5 };     /* the lever under two moves, then an opening */
+        for (int i = 0; i < 3; i++)
+            probe_rcs[i] = lever[i];
+        nprobe_rcs = 3;
+        char d[96];
+        int r1 = super_probe_motion(d, sizeof(d)), r2 = super_probe_motion(d, sizeof(d));
+        int r3 = super_probe_motion(d, sizeof(d));
+        CHECK(r1 == 4 && r2 == 4 && r3 == 0 && super_motion_fault(),
+              "a move stopped under the lever counts as one stopped under an opening: the third is the fault");
     }
     reset_state();
     CHECK(super_controller_stop() == 0, "the operator's stop, with no controller running");
@@ -2570,8 +2680,13 @@ int main(void)
     pthread_mutex_unlock(&mu);
     logs[0] = '\0';
     tick();
-    CHECK(child_pid == 0 && !strstr(logs, "unexpected") && !strstr(logs, "respawn in") && backoff_s == 4,
-          "the gate's stop at idle is an expected exit: no warning, no backoff");
+    {
+        /* the exit's line, said in its expected form: nothing after the uptime */
+        const char *ex = strstr(logs, "controller exited (status");
+        const char *eol = ex ? strchr(ex, '\n') : NULL;
+        CHECK(child_pid == 0 && eol && eol[-1] == ')' && !strstr(logs, "respawn in") && backoff_s == 4,
+              "the gate's stop at idle is an expected exit: said as one, no backoff");
+    }
     dev_image = 0;
     unsetenv("GF_DATA_STATE");
     reset_state();
@@ -2598,6 +2713,56 @@ int main(void)
               "a mode switch whose probe ends in a motion fault answers then, not at its 90 s bound");
         super_shutdown();
     }
+    reset_state();
+    probe_rc = -4;
+    real_sleep_us = 2000;
+    {
+        /* The cloud wizard's transient switch selects the mode without
+         * storing it: a daemon that starts again comes back in the
+         * stored mode. */
+        pthread_mutex_lock(&mu);
+        th_run = 1;
+        pthread_mutex_unlock(&mu);
+        pthread_create(&th, NULL, super_main, NULL);
+        char err[160] = "";
+        settings_sets = 0;
+        int src = super_mode_switch_ex("grbl", NULL, 0, err, sizeof(err));
+        CHECK(src == -1 && super_motion_fault() && settings_sets == 0,
+              "a transient switch past its refusals persists no controller_mode");
+        super_shutdown();
+    }
+    reset_state();
+    real_sleep_us = 2000;
+    {
+        /* The idle lamp owed after a spawn: a camera request holding the
+         * lamp's lock leaves it owed, and the loop goes on without
+         * waiting; the next pass after the lock is free writes it. */
+        lamp_busy = 1;
+        lamp_tries = lamp_applied = 0;
+        pthread_mutex_lock(&mu);
+        lamp_pending = 1;
+        th_run = 1;
+        pthread_mutex_unlock(&mu);
+        pthread_create(&th, NULL, super_main, NULL);
+        for (int i = 0; i < 2000 && lamp_tries < 3; i++)
+            usleep(2000);
+        pthread_mutex_lock(&mu);
+        int owed = lamp_pending;
+        pthread_mutex_unlock(&mu);
+        CHECK(lamp_tries >= 3 && lamp_applied == 0 && owed,
+              "a busy camera lock leaves the idle lamp owed, and the loop runs on");
+        lamp_busy = 0;
+        for (int i = 0; i < 2000 && !lamp_applied; i++)
+            usleep(2000);
+        CHECK(lamp_applied == 1, "once the lock is free the owed lamp is written, once");
+        super_shutdown();
+    }
+    reset_state();
+    probe_rc = -4;                      /* the run refused... */
+    put_tainted("128\n");               /* ...after an oops: TAINT_DIE */
+    CHECK(!run_until_spawned(3.0) && super_motion_fault() && strstr(probe_detail, "restarts"),
+          "a probe the kernel refuses after an oops names the restart, not the drivers' fault lines");
+    put_tainted("0\n");
     reset_state();
 
     printf("Z. what lands while the lock is down; no broker, no controller; nothing before the listener\n");

@@ -39,6 +39,20 @@ int super_motion_fault(void);
 /* as: the machine-lease owner the caller is (a wizard switching the mode
  * inside its own hold), or NULL for anybody else. */
 int super_mode_switch(const char *mode, const char *as, char *err, size_t elen);
+/* The same switch, persisted only when persist is set: a transient one
+ * (the cloud wizard's excursion) changes the mode that runs and GET /mode
+ * reports, and leaves controller_mode as it was, so a daemon that starts
+ * again comes back in the stored mode. */
+int super_mode_switch_ex(const char *mode, const char *as, int persist, char *err, size_t elen);
+
+/* Whether the selected mode (the one GET /mode reports) is cloud. */
+int super_cloud_selected(void);
+/* A settings write that leaves cloud mode (controller_mode=grbl, or cloud
+ * mode turned off) goes through here first: with cloud selected and a
+ * controller running, the switch to GRBL as POST /mode makes it (0, or -1
+ * with its refusal in err, and the write is refused); with nothing
+ * running the selection alone becomes GRBL. 0 when cloud is not selected. */
+int super_mode_leave_cloud(char *err, size_t elen);
 
 /* The stop lever (POST /controller/stop): the safing pair at once, and the
  * controller's SIGTERM from the caller's thread, then stop the active

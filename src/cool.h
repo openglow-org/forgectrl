@@ -66,6 +66,19 @@ int cool_quiet_pump_held(void);
  * alike. */
 #define COOL_TEMP_OFFSET_MAX_C 5.0
 
+/* The legal ranges of the cooling keys outside gates.c's table, for the
+ * settings route and the engine's look at a GFCOOL_* override alike:
+ * cool_aa_offset_counts in ADC counts, cool_cooldown_s and
+ * cool_cooldown_max_s in seconds (both from 0); cool_tec_present 0 or 1
+ * and cool_intake_fans 1 or 2 are whole numbers. */
+#define COOL_AA_OFFSET_MAX_COUNTS 60.0
+#define COOL_COOLDOWN_SETTING_MAX_S 1800.0
+
+/* The legal range of a cooling tunable's setting (key, a cool_* name):
+ * 1 with *lo, *hi and *whole (1: whole numbers only) filled, 0 for a key
+ * with none. */
+int cool_setting_range(const char *key, double *lo, double *hi, int *whole);
+
 /* Start the engine: resolve tunables (GFCOOL_* env > cool_* settings >
  * compiled defaults), take the idle posture (pump on, TEC off, purge
  * on, heater off, fans idle), and launch the 1 Hz policy thread that
@@ -196,11 +209,14 @@ long cool_coolant_offset_counts(void);
  * settings reply's per-key state. */
 int cool_gates_off_json(char *buf, size_t len);
 
-/* The engine as the sensors logger samples it (senslog.h): the phase,
- * the verdict and its reason as published, and the armed window. */
+/* The engine as the sensors logger and the event stream sample it
+ * (senslog.h, events.h): the phase, the verdict and its reason as
+ * published, the armed window as GET /cool/status reads it, and the two
+ * coolant temperatures published with the verdict (-273.15 for none). */
 typedef struct {
     char phase[12], verdict[12], reason[112];
     int hold, fire_ok, armed;
+    double down_c, up_c;
 } cool_view_t;
 void cool_view(cool_view_t *v);
 /* A raw coolant count in degrees, converted as the engine converts its

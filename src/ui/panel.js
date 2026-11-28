@@ -428,6 +428,7 @@ function refreshSnap() {
 // MJPEG for the rest of the session.
 var h264Abort = null;
 var h264Failed = false;
+var h264Url = null; // the MediaSource's object URL, revoked with the view
 
 function stopH264() {
   if (h264Abort) {
@@ -437,6 +438,10 @@ function stopH264() {
   var v = $('camvid');
   v.style.display = 'none';
   v.removeAttribute('src');
+  if (h264Url) {
+    URL.revokeObjectURL(h264Url);
+    h264Url = null;
+  }
   $('cam').style.display = '';
 }
 
@@ -460,7 +465,8 @@ function startH264() {
       if (!MediaSource.isTypeSupported(mime)) throw new Error(mime);
       var ms = new MediaSource();
       var v = $('camvid');
-      v.src = URL.createObjectURL(ms);
+      h264Url = URL.createObjectURL(ms);
+      v.src = h264Url;
       var reader = resp.body.getReader();
       ms.addEventListener('sourceopen', function () {
         var sb = ms.addSourceBuffer(mime);
@@ -551,8 +557,10 @@ $('cam').onerror = function () {
       }
       if (s.cam === 'lid' && retries++ < 5) {
         $('cammsg').textContent = 'stream retrying\u2026';
+        // startMjpeg, not the <img> alone: an H.264 view that ended is
+        // taken down, so the retry is what shows.
         setTimeout(function () {
-          if (liveOn) $('cam').src = '/cam/stream?cam=lid&t=' + Date.now();
+          if (liveOn) startMjpeg();
         }, 700);
       } else {
         $('cammsg').textContent =
@@ -784,10 +792,14 @@ function portOnce(btnId, url, msgId) {
  * reason to lock the page or to put the busy banner up: it would move
  * the pad under the pointer. The port says when the jog is over, and its
  * position reads out live until then. */
-function jogWatch() {
+function jogWatch(capS) {
   if (JOG.active) return;
   JOG.active = true;
+  /* The watch is the jog's alone: a state that is neither Jog nor Idle (a
+   * sender's job, a hold, an alarm) ends it at once, and so does the
+   * jog's own time (its distance at its feed) and 5 s past it. */
   var idleSince = 0,
+    until = Date.now() + ((capS || 0) + 5) * 1000,
     tick = function () {
       fetch('/motion/state', { cache: 'no-store' })
         .then(function (r) {
@@ -798,8 +810,9 @@ function jogWatch() {
           if (st) jogShowPos(st.mpos);
           if (!st || (st.state === 'Idle' && !st.port_jog)) idleSince = idleSince || now;
           else idleSince = 0;
+          var other = st && st.state !== 'Idle' && st.state !== 'Jog';
           // The kernel plays the move's tail after the controller reads idle.
-          if (idleSince && now - idleSince > 700) {
+          if (other || now > until || (idleSince && now - idleSince > 700)) {
             JOG.active = false;
             loadMach();
           } else setTimeout(tick, 200);
@@ -814,9 +827,10 @@ function jogWatch() {
 /* One bounded step per press. It is a jog through the port, so a Grbl
  * client stays connected, and goes first whenever it sends a line. */
 function jog(ax, dir) {
-  var mm = Math.round(jogStepMm() * dir * 1000) / 1000;
-  portPost('/motion/jog?' + ax + '=' + mm + '&feed=' + JOG.speeds[JOG.speedIx][1], 'msg-jog', function (ok) {
-    if (ok) jogWatch();
+  var mm = Math.round(jogStepMm() * dir * 1000) / 1000,
+    feed = JOG.speeds[JOG.speedIx][1];
+  portPost('/motion/jog?' + ax + '=' + mm + '&feed=' + feed, 'msg-jog', function (ok) {
+    if (ok) jogWatch((Math.abs(mm) / feed) * 60);
   });
 }
 function jogCancel() {
@@ -916,6 +930,12 @@ function renderMode() {
   var note = !MD.gated && MD.why ? ' - ' + MD.why : '';
   el.textContent = st ? 'controller ' + st + (MD.pid ? ' (pid ' + MD.pid + ')' : '') + note : '';
   el.className = 'msg ' + (fault ? 'b-bad' : st === 'running' ? 'b-ok' : 'b-warn');
+  /* The mode buttons say the mode that runs (GET /mode), which a setup
+   * check's cloud excursion changes without storing it. */
+  if (MD.mode) {
+    $('mode-grbl').className = 'segbtn' + (MD.mode === 'grbl' ? ' segon' : '');
+    $('mode-cloud').className = 'segbtn' + (MD.mode === 'cloud' ? ' segon' : '');
+  }
   $('ctl-retry').style.display = fault ? '' : 'none';
   renderGate();
 }
@@ -1393,41 +1413,48 @@ function setBanner(b, html) {
 function faultTime(t) {
   return t ? new Date(t * 1000).toLocaleString() : '';
 }
+/* A refused Acknowledge's words, shown in the banner that holds the
+ * button, on whatever tab is open; gone with the attention. */
+var attnAckErr = '';
 function renderAttention() {
   var b = $('attn-banner'),
     a = CL && CL.attention;
   if (!b) return;
   if (!a || !a.standing) {
+    attnAckErr = '';
     setBanner(b, '');
     return;
   }
   var what = esc(a.reason || a.verdict);
   setBanner(
     b,
-    a.live
+    (a.live
       ? '\u26A0 Firing is blocked: ' + what + '. Started ' + esc(faultTime(a.at)) +
           '. The button flashes red until this is fixed.'
       : '\u26A0 ' + what + '. Started ' + esc(faultTime(a.at)) +
           (a.cleared_at ? ', ended ' + esc(faultTime(a.cleared_at)) : '') +
           '. Firing stays blocked until you acknowledge this. ' +
-          '<button type="button" data-nolock="1" onclick="attentionAck()">Acknowledge</button>'
+          '<button type="button" data-nolock="1" onclick="attentionAck()">Acknowledge</button>') +
+      (attnAckErr ? " <span class='b-bad'>" + esc(attnAckErr) + '</span>' : '')
   );
 }
 function attentionAck() {
+  attnAckErr = '';
   fx('/cool/attention/ack', { method: 'POST' })
     .then(function (r) {
       if (!r.ok)
         return r.text().then(function (t) {
-          changedMsg('Acknowledge: ' + (r.status === 409 ? 'the failure still stands' : t || r.status), 'b-bad');
+          attnAckErr = 'Acknowledge: ' + (r.status === 409 ? 'the failure still stands' : t || r.status);
         });
     })
     .catch(function (e) {
-      changedMsg('Acknowledge: ' + String(e), 'b-bad');
+      attnAckErr = 'Acknowledge: ' + String(e);
     })
     .then(loadCool);
 }
-/* The faults that cleared on their own: nothing is blocked, and they stand here
- * until they are dismissed. */
+/* The faults that cleared on their own, and the warnings that block nothing
+ * (the crash watch off, the supply's power-good dropped): nothing is
+ * blocked, and they stand here until they are dismissed. */
 function renderNotices() {
   var b = $('notice-banner'),
     n = CL && CL.notices,
@@ -1437,10 +1464,15 @@ function renderNotices() {
   if (n && n.length) {
     n.forEach(function (x) {
       upto = Math.max(upto, x.seq);
-      html +=
-        '<div>\u26A0 ' + esc(x.reason || x.verdict) + '. Started ' + esc(faultTime(x.at)) +
-        ', cleared on its own ' + esc(faultTime(x.cleared_at)) +
-        (x.times > 1 ? ' (' + x.times + ' times, this is the last)' : '') + '.</div>';
+      if (x.kind === 'warning')
+        html +=
+          '<div>\u26A0 ' + esc(x.reason) + '. At ' + esc(faultTime(x.at)) +
+          (x.times > 1 ? ' (the first of ' + x.times + ' times)' : '') + '.</div>';
+      else
+        html +=
+          '<div>\u26A0 ' + esc(x.reason || x.verdict) + '. Started ' + esc(faultTime(x.at)) +
+          ', cleared on its own ' + esc(faultTime(x.cleared_at)) +
+          (x.times > 1 ? ' (' + x.times + ' times, this is the last)' : '') + '.</div>';
     });
     html += '<a href="#" data-nolock="1" onclick="noticesDismiss(' + upto + '); return false;">Dismiss</a>';
   }
@@ -3057,12 +3089,63 @@ function renderGfSvc() {
     b.style.display = 'none';
   }
 }
+/* Contact with the machine: the time of the last good /status. Past
+ * STALE_MS with none (a dropped network, a restart, a refused read), every
+ * tab says what it shows is old and the cards gray, until one answers. A
+ * hidden tab's polls stop, so its time on return is judged from the
+ * moment it shows again. */
+var lastGood = 0,
+  shownAt = Date.now(),
+  STALE_MS = 8000;
+function staleCheck() {
+  if (document.hidden) return;
+  var now = Date.now(),
+    stale = now - Math.max(lastGood, shownAt) > STALE_MS,
+    b = $('stale-banner');
+  if (!b) {
+    b = document.createElement('div');
+    b.id = 'stale-banner';
+    b.className = 'banner banner-bad';
+    b.style.display = 'none';
+    var at = $('attn-banner');
+    if (at && at.parentNode) at.parentNode.insertBefore(b, at);
+    else document.body.insertBefore(b, document.body.firstChild);
+    var st = document.createElement('style');
+    st.textContent = '.ff-stale .card{opacity:.45}';
+    document.head.appendChild(st);
+  }
+  setBanner(
+    b,
+    stale
+      ? '⚠ No answer from the machine' +
+          (lastGood ? ' since ' + esc(new Date(lastGood).toLocaleTimeString()) : '') +
+          ': what you see is old.'
+      : ''
+  );
+  document.body.classList.toggle('ff-stale', stale);
+}
+/* A poll that runs only while the tab shows; a tab that shows again polls
+ * at once. */
+var polls = [];
+function every(fn, ms) {
+  polls.push(fn);
+  setInterval(function () {
+    if (!document.hidden) fn();
+  }, ms);
+}
+document.addEventListener('visibilitychange', function () {
+  if (document.hidden) return;
+  shownAt = Date.now();
+  for (var i = 0; i < polls.length; i++) polls[i]();
+});
 function loadMach() {
   fetch('/status')
     .then(function (r) {
+      if (!r.ok) throw new Error('status ' + r.status);
       return r.json();
     })
     .then(function (m) {
+      lastGood = Date.now();
       M = m;
       locked = (!!(M.state && M.state !== 'idle') && !JOG.active) || !!M.diag || !!leaseHolder();
       lockApply();
@@ -3130,17 +3213,18 @@ fetch('/settings')
   .catch(function () {});
 initHelp();
 loadMach();
-setInterval(loadMach, 2500);
+every(loadMach, 2500);
 loadCool();
-setInterval(loadCool, 2500);
+every(loadCool, 2500);
 loadMode();
-setInterval(loadMode, 2500);
+every(loadMode, 2500);
 loadCam();
-setInterval(loadCam, 5000);
+every(loadCam, 5000);
 loadDiag();
-setInterval(loadDiag, 2500);
+every(loadDiag, 2500);
 loadWizards();
-setInterval(loadWizards, 10000);
+every(loadWizards, 10000);
+setInterval(staleCheck, 1000);
 loadSlots();
 jobPoll();
 loadRelease();

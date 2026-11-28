@@ -10,9 +10,9 @@
 # pulse device a plain file), with FORGECTRL_FORGEEXT a stand-in for the
 # extension host, FORGECTRL_EXT_STATUS the host's status file, and
 # FORGECTRL_EXT_STAGE the staging file under the same directory. The
-# stand-in is tests/host_ext_forgeext.c, compiled here: started as hold
+# stand-in is tests/host_ext_forgeext.c, compiled here: started as run
 # before the daemon, it is a host that is alive (its status file names its
-# own pid, and /proc/<pid>/exe is FORGECTRL_FORGEEXT); run as any other
+# own pid, /proc/<pid>/exe is FORGECTRL_FORGEEXT, its command line "run"); run as any other
 # command, it records its arguments and answers for one package,
 # org.example.hostext, with a wizard check. The record seeded accepts the
 # advisories and leaves the gate closed, so no controller starts. One
@@ -221,7 +221,7 @@ i=0
 while [ $i -lt 200 ]; do echo "line $i of an archive the stand-in takes"; i=$((i + 1)); done > "$T/taken.ffx"
 
 # The host that is alive, before the daemon.
-FORGECTRL_EXT_STATUS="$HOST_STATUS" "$T/bin/forgeext" hold &
+FORGECTRL_EXT_STATUS="$HOST_STATUS" "$T/bin/forgeext" run &
 HPID=$!
 until_ok 50 test -s "$HOST_STATUS" || fatal "the stand-in host wrote no status file"
 
@@ -412,7 +412,9 @@ expect '|ready' "$(jget "$T/dark.json" '"%s|%s" % (d.get("error") or "", (d.get(
     "the run ends with no error and the check's summary"
 grep "^wizard $PKG answer " "$RAN" | grep -qF '"answer":"yes"' && ok "the host was answered yes" \
     || bad "the host's answers: $(grep answer "$RAN")"
-sleep 11                        # the Setup page's list is built again at most every 10 s
+# the Setup page's list is built again at most every 10 s
+listed_done() { [ "$(listed)" = '{"done": true, "id": "'$WID'", "title": "forgetest check"}' ]; }
+until_ok 75 listed_done
 expect '{"done": true, "id": "'$WID'", "title": "forgetest check"}' "$(listed)" "GET /wiz then lists the check done"
 expect "$WIZARDS" "$(record_wizards)" "the setup record's wizards are as they were ($(echo $WIZARDS | wc -w) of them)"
 case " $(record_wizards)" in *" pkg:"*) bad "the setup record holds a package's check" ;; *) ok "and none is a package's" ;; esac

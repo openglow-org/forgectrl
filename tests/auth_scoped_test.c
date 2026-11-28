@@ -333,6 +333,20 @@ int main(void)
     CHECK(!on_route("host", 0, 1) && strstr(body(), "does not hold host"), "an operator's token on the host's own route: %s", body());
     fresh(LAN); u_map_put(req.map_header, "X-ForgeFIRM-Client", "extension-host");
     CHECK(!auth_local_viewer(&req), "the host's viewer header from the LAN made a local viewer");
+    /* The head camera's access rule with the lid open (cam.c): a local
+     * viewer is the panel (its token) or the extension host (its header
+     * from this host), never a scoped token and never nobody. */
+    fresh("127.0.0.1"); u_map_put(req.map_header, "X-ForgeFIRM-Client", "extension-host");
+    int host_viewer = auth_local_viewer(&req);
+    fresh("127.0.0.1"); panel_token(tok);
+    int panel_viewer = auth_local_viewer(&req);
+    fresh("127.0.0.1"); bearer(pend);
+    int scoped_viewer = auth_local_viewer(&req);
+    fresh("127.0.0.1");
+    int nobody_viewer = auth_local_viewer(&req);
+    CHECK(host_viewer && panel_viewer && !scoped_viewer && !nobody_viewer,
+          "local viewers: host %d, panel %d, scoped %d, nobody %d", host_viewer, panel_viewer, scoped_viewer,
+          nobody_viewer);
 
     /* No account: the setup page's routes, and no other. */
     have_account = 0;

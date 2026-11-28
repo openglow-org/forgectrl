@@ -12,9 +12,9 @@
 # controller running, while the controller's state file says a job waits
 # for the press, and while it says a Grbl sender is connected. With the
 # file current and idle with no sender, and an event stream open, the
-# check is started and left at its first wait: with no switch device the
-# lid reads open, so it waits on "Close the lid to begin." and moves
-# nothing. While it waits, one case each:
+# check is started and left at its first wait: the switch device's stand-in
+# (an ioctl shim reading the word from a file) says the lid is open, so it
+# waits on "Close the lid to begin." and moves nothing. While it waits, one case each:
 #
 #   the controller is stopped: the check asks for the button, and no
 #     controller listens for the press meanwhile
@@ -110,7 +110,8 @@ start_daemon() {
     env LD_LIBRARY_PATH="$ULIB" FORGECTRL_HOST_TEST=1 \
         FORGECTRL_DATA_DIR="$T/data" FORGECTRL_CONF="$CONF" \
         FFLOG_CONF="$CONF" FFLOG_SOCK="$T/no-log" FFLOG_STDERR=1 \
-        GF_RUN_DIR="$T/run" GF_SYSFS_ROOT="$SYS/" GF_SWITCH_DEV="$T/no-switches" \
+        GF_RUN_DIR="$T/run" GF_SYSFS_ROOT="$SYS/" GF_SWITCH_DEV="$T/switches.dev" \
+        HOST_EVSW="$T/evsw" LD_PRELOAD="$T/evsw.so" \
         GF_SWITCH_WORD_FILE="$T/switches" GF_PULSE_DEV="$T/pulse" GF_RUN_END_GAP_MS=1500 \
         GF_PAUSE_DIR="$T/pause" GF_THREAD_FAIL_FILE="$T/thread-fail" \
         FORGECTRL_RELCHECK_URL="http://127.0.0.1:1/no-release" \
@@ -137,6 +138,47 @@ for a in cnc/stop cnc/laser_latch cnc/laser_latch_cooling cnc/enable cnc/disable
     : > "$SYS/$a"
 done
 echo 8 > "$T/switches"
+# The switch device as the status reads it (EVIOCGSW): the word in
+# $T/evsw, 0 (the lid open). A word the shim cannot read fails the ioctl.
+echo 0 > "$T/evsw"
+cat > "$T/evsw.c" <<'EOF'
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <linux/input.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+int ioctl(int fd, unsigned long req, ...)
+{
+    va_list ap;
+    va_start(ap, req);
+    void *arg = va_arg(ap, void *);
+    va_end(ap);
+    /* the device's name: the switches' */
+    if (_IOC_TYPE(req) == 'E' && _IOC_NR(req) == _IOC_NR(EVIOCGNAME(0)) && _IOC_DIR(req) == _IOC_READ)
+        return snprintf(arg, _IOC_SIZE(req), "switches") + 1;
+    if (_IOC_TYPE(req) == 'E' && _IOC_NR(req) == _IOC_NR(EVIOCGSW(0)) && _IOC_DIR(req) == _IOC_READ) {
+        const char *wf = getenv("HOST_EVSW");
+        FILE *f = wf ? fopen(wf, "r") : NULL;
+        unsigned long word;
+        int got = f && fscanf(f, "%lu", &word) == 1;
+        if (f)
+            fclose(f);
+        if (!got)
+            return -1;
+        unsigned char *b = arg;
+        for (unsigned i = 0; i < _IOC_SIZE(req); i++)
+            b[i] = (unsigned char)(word >> (8 * i));
+        return (int)_IOC_SIZE(req);
+    }
+    static int (*real)(int, unsigned long, ...);
+    if (!real)
+        real = (int (*)(int, unsigned long, ...))dlsym(RTLD_NEXT, "ioctl");
+    return real(fd, req, arg);
+}
+EOF
+cc -shared -fPIC -O2 -o "$T/evsw.so" "$T/evsw.c" -ldl || fatal "the switch device's stand-in did not build"
+: > "$T/switches.dev"
 : > "$T/pulse"
 : > "$T/port.log"
 echo "cool_intake_fans = 1" > "$CONF"
@@ -284,7 +326,8 @@ until_ok 150 stopped && ok "the check is not running" || bad "the check still ru
 until_ok 100 eval '[ "$(cat "$T/ctl.pid")" != "$CTL0" ] && ctl_up' && ok "the controller runs again" \
     || bad "no controller runs after the check"
 expect 200 "$(post /settings "$TOKEN" -d "ui_units=$UNITS")" "the same settings write is then 200"
-sleep 1
+freed_on_stream() { tail -c +$((OFF + 1)) "$T/events" | grep -q '"owner":null'; }
+until_ok 25 freed_on_stream
 kill $EVS 2>/dev/null
 wait $EVS 2>/dev/null
 EVS=

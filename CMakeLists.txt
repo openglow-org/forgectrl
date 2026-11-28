@@ -188,6 +188,7 @@ target_link_libraries(curverec_test -Wl,--wrap=fopen -Wl,--wrap=unlink -Wl,--wra
 # A sanitized bundle is what gets attached to public issue reports.
 add_executable(sanitize_test tests/sanitize_test.c src/sanitize.c)
 target_compile_options(sanitize_test PRIVATE -Wall -Wextra)
+target_compile_definitions(sanitize_test PRIVATE TESTS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests")
 
 # Host unit test for the motion gate's enclosure read and the probe: the
 # EV_SW word maps to the verdict and the operator's words, every way the
@@ -236,6 +237,11 @@ target_compile_options(camlamp_test PRIVATE -Wall -Wextra)
 add_executable(cool_gate_test tests/cool_gate_test.c src/gates.c)
 target_compile_options(cool_gate_test PRIVATE -Wall -Wextra)
 target_link_libraries(cool_gate_test m)
+
+# Host unit test for the PIC sampler's snapshot as every PIC reader takes
+# it (src/picsnap.h): served only while current, else the attributes.
+add_executable(picsnap_test tests/picsnap_test.c)
+target_compile_options(picsnap_test PRIVATE -Wall -Wextra)
 
 # Host unit test for the cooling engine, tick by tick: the air-assist
 # offset, SENSOR, COLD, warm-up, the fan acknowledgment, the hang
@@ -351,6 +357,7 @@ target_link_libraries(flowrun_test m pthread)
 # stop writes, and a switch device that could not be read.
 add_executable(senslog_test tests/senslog_test.c src/senslogfmt.c)
 target_compile_options(senslog_test PRIVATE -Wall -Wextra)
+target_compile_definitions(senslog_test PRIVATE TESTS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests")
 target_link_libraries(senslog_test m pthread)
 
 
@@ -429,9 +436,6 @@ add_executable(camkey_test tests/camkey_test.c src/camkey.c src/sha256.c
 target_compile_options(camkey_test PRIVATE -Wall -Wextra)
 target_link_libraries(camkey_test pthread)
 
-# Host unit test for the certificate: made once, loaded back, the
-# fingerprint stable across a reload, the names on it. CI runs it after
-# the build.
 # The cooling diagnostic's calibration window (diag.c, included whole): a count
 # that is no temperature is no sample.
 add_executable(diag_test tests/diag_test.c)
@@ -477,9 +481,6 @@ target_compile_options(grblport_test PRIVATE -Wall -Wextra)
 target_compile_definitions(grblport_test PRIVATE GRBLPORT_REPLY_TIMEOUT_MS=300)
 target_link_libraries(grblport_test pthread m)
 
-# The machine lease: one holder and its refusal, one owner under a holder,
-# the sender kind beside a connected client, the /status document, and
-# sixteen threads asking at once.
 # The job runner and the daemon's own sender under it, against a mock
 # controller on a local port: the lease as a sender on every way in and
 # out, a posted program's check, its M2, and its abort; the sender's
@@ -571,6 +572,9 @@ target_link_libraries(wizpkg_test jansson pthread)
 target_compile_options(extpkg_test PRIVATE -Wall -Wextra)
 target_link_libraries(extpkg_test jansson pthread)
 
+# The machine lease: one holder and its refusal, one owner under a holder,
+# the sender kind beside a connected client, the /status document, and
+# sixteen threads asking at once.
 add_executable(lease_test tests/lease_test.c src/lease.c)
 target_compile_options(lease_test PRIVATE -Wall -Wextra)
 target_link_libraries(lease_test pthread)
@@ -583,6 +587,9 @@ add_executable(events_test tests/events_test.c src/events.c src/fflog.c)
 target_compile_options(events_test PRIVATE -Wall -Wextra)
 target_link_libraries(events_test -Wl,--wrap=clock_gettime pthread jansson m)
 
+# Host unit test for the certificate: made once, loaded back, the
+# fingerprint stable across a reload, the names on it. CI runs it after
+# the build.
 add_executable(tls_test tests/tls_test.c src/tls.c src/fflog.c)
 target_compile_options(tls_test PRIVATE -Wall -Wextra)
 target_link_libraries(tls_test gnutls pthread)
@@ -754,7 +761,9 @@ foreach(t ${ALL_TARGETS})
     set(want "a run: line that starts with tests/fflog_e2e.sh, after sudo and sh when given, and holds no | or &")
     set(step "^(sudo[ \t]+)?(sh[ \t]+)?tests/fflog_e2e\\.sh([ \t]|$)")
   else()
-    add_test(NAME ${t} COMMAND ${t} WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    # In the build directory: what a test writes stays out of the source
+    # tree; the two that read the golden records take its path (TESTS_DIR).
+    add_test(NAME ${t} COMMAND ${t} WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
     set(want "./build/${t} as its whole run: line")
     set(step "^\\./build/${t}$")
   endif()

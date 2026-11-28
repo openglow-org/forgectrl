@@ -19,6 +19,7 @@
  * - a count that converts under 0 C (982.94 and up): an open sensor can
  *   read a few counts under the rail, and a loop that cold is not fit to
  *   run either.
+ * The rules judge the raw count, before the air-assist and offset corrections, so a loop a few degrees over 0 C with the air assist at run duty reads as no reading.
  *
  * Every rule is judged on the count as the sensor gave it, before the
  * air-assist lift is taken off and before the per-machine correction is

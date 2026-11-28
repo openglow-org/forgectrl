@@ -69,6 +69,8 @@
 #include "wizdark.h"
 #include "wizpkg.h"
 #include "wizlive.h"
+#include "super.h"
+#include "paths.h"
 #include "testhook.h"
 #include "camkey.h"
 #include "tokens.h"
@@ -533,9 +535,8 @@ static void head_info(char *hw_id, size_t hl, char *serial, size_t sl,
                       char *version, size_t vl)
 {
     hw_id[0] = serial[0] = version[0] = '\0';
-    const char *root = ff_test_hook("GF_SYSFS_ROOT");
     char path[256];
-    snprintf(path, sizeof(path), "%s/head/info", root ? root : "/sys/glowforge");
+    snprintf(path, sizeof(path), "%shead/info", ff_sysfs_root());
     FILE *f = fopen(path, "r");
     if (!f)
         return;
@@ -1271,6 +1272,14 @@ int cb_wiz_cloud(const struct _u_request *req, struct _u_response *res, void *ud
          * knows what does, and what each falls back to. */
         const char *keys[5] = { "cloud_enabled" }, *vals[5] = { "0" };
         size_t n = 1 + builtin_request_sweep(cloud_off_param, NULL, keys + 1, vals + 1, 4);
+        /* A cloud client that runs is switched out first (super.h). */
+        char why[160];
+        if (super_mode_leave_cloud(why, sizeof(why)) != 0) {
+            json_decref(applied);
+            json_decref(result);
+            snprintf(err, sizeof(err), "cannot leave cloud mode: %.70s", why);
+            return reply_error(res, 409, err);
+        }
         if (apply_settings(keys, vals, n, applied, err, sizeof(err)) != 0) {
             json_decref(applied);
             json_decref(result);

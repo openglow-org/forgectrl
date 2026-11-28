@@ -70,8 +70,11 @@ int main(void)
     san_add_known(S, "PSK", "correct horse battery");
     san_add_known(S, "SHORT", "ab");            /* ignored: too short */
     san_add_known(S, "DIGITS", "1234");         /* ignored: short digits */
+    san_add_known(S, "SSID_GUEST", "MyHomeWiFi Guest");   /* holds the SSID, added after it */
 
     printf("known values:\n");
+    expect("joined MyHomeWiFi Guest at 5 GHz", "joined <SSID_GUEST> at 5 GHz",
+           "a known value that holds another is replaced whole, the longer first");
     expect("machine serial 123456789 signed in",
            "machine serial <SERIAL> signed in", "serial replaced");
     expect("serial 1234567890 is a different number",
@@ -184,7 +187,7 @@ int main(void)
 
     /* The sensors logger's records carry numbers only: every one of the
      * golden records (senslog_test's) leaves the sanitizer as it came. */
-    FILE *g = fopen("tests/senslog_records.txt", "r");
+    FILE *g = fopen(TESTS_DIR "/senslog_records.txt", "r");
     char rec[4096];
     int n = 0, kept = 0;
     while (g && fgets(rec, sizeof(rec), g)) {

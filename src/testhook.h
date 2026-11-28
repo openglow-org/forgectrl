@@ -7,20 +7,19 @@
  * FORGECTRL_HOST_TEST=1 says the daemon runs on a host under a host
  * test: main.c then leaves the radio alone, super.c the OOM scores, and
  * the test hooks are honored. A test hook moves a machine path for a
- * host test: GF_SYSFS_ROOT the sysfs tree of the kernel module (it ends
- * with '/'), GF_SWITCH_DEV the switch device, GF_RUN_DIR the run
+ * host test: GF_SYSFS_ROOT the sysfs tree of the kernel module, the lens
+ * hunt's included (it ends with '/'), GF_SWITCH_DEV the switch device, GF_RUN_DIR the run
  * directory, GF_DEV_MARKER the dev-image marker (/etc/forgefirm-dev),
  * GF_DATA_STATE the boot's data record (/run/forgefirm-data.state),
  * GF_LED_ROOT the LED class (/sys/class/leds), GF_IIO_ROOT the iio
  * devices the motion probe finds the head accelerometer among
  * (/sys/bus/iio/devices), GF_PULSE_DEV the pulse device (/dev/glowforge),
- * GF_SYSFS_DIR the lens hunt's sysfs tree (/sys/glowforge, without the
- * trailing '/'), GF_GRBL_PORT the Grbl port the daemon's streamers dial
+ * GF_GRBL_PORT the Grbl port the daemon's streamers dial
  * (23), GF_PROC_STAT the CPU counters (/proc/stat). Two change what the
  * daemon reads or how it moves: GF_SWITCH_WORD_FILE names a file holding
  * the switch word in place of the switch device's, and GF_LENS_STEP_US
- * shortens the lens hunt's step cadence. Two more stand in for a
- * program a host test must not run: GF_SLOT_LIST names a file that holds
+ * shortens the lens's step cadence (the hunt's and the setup checks'
+ * passes). Two more stand in for a program a host test must not run: GF_SLOT_LIST names a file that holds
  * the slot inventory in place of `ffboot -l`, and GF_REBOOT_FILE a file
  * a reboot the daemon schedules is written to in place of the reboot
  * (the reboot stands pending while that file does: the test removes it
@@ -35,8 +34,9 @@
  * idle connection timeout, GF_PRESS_TIMEOUT_S the Setup page's press
  * wait and its request's life, GF_PRESS_RES_S the renewal its poll gives
  * the press's reservation, GF_RESET_HOLD_S the button hold at start
- * that resets the account, GF_PRESS_DEBOUNCE_MS lengthens how long a
- * press must still be held after the wait first reads it, and
+ * that resets the account, GF_GRBL_RETURN_S the Cloud header step's
+ * retries of its switch back to GRBL, GF_PRESS_DEBOUNCE_MS lengthens how
+ * long a press must still be held after the wait first reads it, and
  * GF_CONSENT_LINGER_S shortens how long a consent's reservation stands
  * after its press. GF_PAUSE_DIR names a directory of pauses
  * (ff_test_pause): a route that reaches a named point waits there while

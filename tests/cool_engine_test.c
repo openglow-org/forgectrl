@@ -120,6 +120,8 @@
  *              and drives no TEC
  *   O5.        a lid IR channel unreadable: SENSOR at the second tick, the
  *              others judged meanwhile
+ *   D8.        the tick's PIC readings: the sampler's snapshot judged while
+ *              it is current, the attributes once it is 200 ms old
  *   gates C.   the critical line under the loop: CRITICAL, no resume, gone
  *              with the session; at 70 it is off and the ceiling pauses
  *   gates D.   a fan floor no fan meets: AIRFLOW after the grace and three
@@ -177,7 +179,14 @@
  * run session, the two corrections) and the yields that land at once (K3);
  * no engine heat outside a warm-up; the warnings that arm the flight
  * recorder; the retired flow-check settings; the shutdown's order, the TEC
- * off on both sides of the engine's join.
+ * off on both sides of the engine's join. Each of the eight warnings that
+ * change no verdict (the diagnostics' take, a silent controller, the
+ * supply's power-good, the crash watch's three, a stalled warm-up, a timed
+ * out cooldown) is checked where its case raises it: logged, not the
+ * published reason, and a notice of the warning kind; and where its
+ * condition clears, off the verdict document under the same number. Two
+ * warnings raised in one tick go out on two documents, in order, and a
+ * cleared notice moves neither the document's warning nor its number.
  */
 #define GF_SYSFS    "cool-engine-test/sys/"
 #define VERDICT_DIR "cool-engine-test/run"
@@ -384,12 +393,23 @@ static void ext_hold_file(const char *id, int required, int raised, const char *
 
 static char last_log[256];
 static char logbuf[16384];          /* every line since an intake case began */
+static char warnbuf[8192];          /* the latest LOG_WARNING lines, the oldest dropped */
 
 static int log_errs;                /* lines at LOG_ERR, counted by level */
 static int log_crits, log_warns, log_infos;  /* lines at LOG_CRIT, LOG_WARNING, LOG_INFO */
+static int log_fan_infos;           /* LOG_INFO lines that name the fans, in any case */
 /* Called with each line as it is logged: a case that lands a call at
    that moment (another thread, on one core). */
 static void (*fflog_hook)(const char *line);
+
+/* The line names a fan ("fan", "Fans", "FAN", ...). */
+static int names_fan(const char *s)
+{
+    for (; *s; s++)
+        if ((s[0] | 32) == 'f' && (s[1] | 32) == 'a' && (s[2] | 32) == 'n')
+            return 1;
+    return 0;
+}
 
 void fflog(int prio, const char *fmt, ...)
 {
@@ -402,12 +422,30 @@ void fflog(int prio, const char *fmt, ...)
     va_start(ap, fmt);
     vsnprintf(last_log, sizeof(last_log), fmt, ap);
     va_end(ap);
+    log_fan_infos += prio == LOG_INFO && names_fan(last_log);
     size_t n = strlen(logbuf);
     if (n + strlen(last_log) + 2 < sizeof(logbuf))
         snprintf(logbuf + n, sizeof(logbuf) - n, "%s\n", last_log);
+    if (prio == LOG_WARNING) {
+        n = strlen(warnbuf);
+        if (n + strlen(last_log) + 2 >= sizeof(warnbuf)) {     /* the oldest half goes */
+            memmove(warnbuf, warnbuf + n / 2, n - n / 2 + 1);
+            n = strlen(warnbuf);
+        }
+        snprintf(warnbuf + n, sizeof(warnbuf) - n, "%s\n", last_log);
+    }
     printf("    log: %s\n", last_log);
     if (fflog_hook)
         fflog_hook(last_log);
+}
+
+/* The published reason at the moment the stepper fault's line is logged:
+   a warning that takes the reason has written it by then. */
+static char reason_at_fault[COOL_REASON_MAX] = "(none)";
+static void note_reason_at_fault(const char *line)
+{
+    if (strstr(line, "stepper driver fault"))
+        snprintf(reason_at_fault, sizeof(reason_at_fault), "%s", pub_reason);
 }
 
 static int log_has(const char *needle)
@@ -622,7 +660,9 @@ static void make_tree(void)
     put("cnc/laser_latch", "1\n");
     put_long("cnc/faults", 0);
     put_long("cnc/laser_on_sampled", 0);
-    put_long("cnc/laser_pgood_sampled", 0);
+    /* The supply's power-good good all window: a drop is a case's own (its
+     * warning is a notice on the panel). */
+    put_long("cnc/laser_pgood_sampled", 255);
     /* Tach counts are periods: a small count is a fast fan. */
     put_long("thermal/tach_exhaust", 300);
     put_long("thermal/tach_intake_1", 300);
@@ -631,6 +671,8 @@ static void make_tree(void)
     put_long("head/purge_air_current", 629);
     put_long("thermal/heater_pwm", 0);
     put_long("pic/hv_current", 0);
+    put_long("pic/errors", 0);
+    put_long("pic/resyncs", 0);
     /* The lid IR channels at a lit lid's baseline: a channel that does not
      * read is the fire watch's SENSOR. */
     for (int i = 1; i <= 4; i++) {
@@ -756,9 +798,177 @@ static int failures;
     else { printf("  FAIL: %s\n", msg); failures++; } \
 } while (0)
 
+/* The notices of failures that cleared on their own, the warnings' aside. */
+static int cleared_notices(void)
+{
+    int n = 0;
+    for (int i = 0; i < attn_notice_n; i++)
+        n += !attn_notices[i].warning;
+    return n;
+}
+
+/* The verdict document as the next publish writes it (verdict_body_locked,
+ * the writer's own), its sequence number left as it was: its warning and
+ * that warning's number. */
+static json_int_t doc_warning(char *text, size_t len)
+{
+    char body[VERDICT_BODY_MAX];
+    pthread_mutex_lock(&mu);
+    unsigned long seq = verdict_seq;
+    int n = verdict_body_locked(body, sizeof(body));
+    verdict_seq = seq;
+    pthread_mutex_unlock(&mu);
+    json_t *d = n > 0 && (size_t)n < sizeof(body) ? json_loads(body, 0, NULL) : NULL;
+    const char *w = json_string_value(json_object_get(d, "warning"));
+    json_t *s = json_object_get(d, "warning_seq");
+    snprintf(text, len, "%s", w ? w : "");
+    json_int_t ws = json_is_integer(s) ? json_integer_value(s) : -1;
+    if (d)
+        json_decref(d);
+    return ws;
+}
+
+/* The warning number the verdict document carried at the last check. */
+static json_int_t warn_seq_seen = 0;
+
+/* A warning that changes no verdict, said since the last call: in the log,
+ * not the published reason (warn() writes the reason alone, never a
+ * verdict), on the panel as a notice of the warning kind, with no verdict
+ * and nothing cleared, and in the verdict document with its words, under
+ * that notice's number, which moved. */
+static void warned_as_notice(const char *text)
+{
+    int noticed = 0;
+    json_int_t notice_seq = -1;
+    pthread_mutex_lock(&mu);
+    json_t *j = json_loads(pub_notices, 0, NULL);
+    int in_reason = strstr(pub_reason, text) != NULL;
+    pthread_mutex_unlock(&mu);
+    for (size_t i = 0; j && i < json_array_size(j); i++) {
+        json_t *e = json_array_get(j, i);
+        const char *k = json_string_value(json_object_get(e, "kind"));
+        const char *v = json_string_value(json_object_get(e, "verdict"));
+        const char *r = json_string_value(json_object_get(e, "reason"));
+        int match = k && !strcmp(k, "warning") && v && !v[0] && r && strstr(r, text) &&
+                   json_number_value(json_object_get(e, "cleared_at")) == 0;
+        noticed |= match;
+        if (match)
+            notice_seq = json_integer_value(json_object_get(e, "seq"));
+    }
+    if (j)
+        json_decref(j);
+    char msg[200], w[COOL_REASON_MAX];
+    snprintf(msg, sizeof(msg), "\"%s\": logged, not the reason, a warning's notice", text);
+    CHECK(strstr(warnbuf, text) && !in_reason && noticed, msg);
+    json_int_t ws = doc_warning(w, sizeof(w));
+    snprintf(msg, sizeof(msg), "\"%s\": in the verdict document, under its notice's number, which moved", text);
+    CHECK(strstr(w, text) && ws == notice_seq && ws != warn_seq_seen, msg);
+    warn_seq_seen = ws;
+    warnbuf[0] = '\0';
+}
+
+/* The same warning again, said since the last call: counted on its notice
+ * (one notice, times 2), the verdict document's number unmoved. */
+static void warned_again(const char *text)
+{
+    char w[COOL_REASON_MAX], msg[200];
+    pthread_mutex_lock(&mu);
+    const attn_notice_t *last = attn_notice_n ? &attn_notices[attn_notice_n - 1] : NULL;
+    int counted = last && last->warning && strstr(last->reason, text) && last->times == 2 &&
+                  (json_int_t)last->seq == warn_seq_seen;
+    pthread_mutex_unlock(&mu);
+    json_int_t ws = doc_warning(w, sizeof(w));
+    snprintf(msg, sizeof(msg), "\"%s\" again: one notice, times 2, the document's number unmoved", text);
+    CHECK(strstr(warnbuf, text) && counted && ws == warn_seq_seen && strstr(w, text), msg);
+    warnbuf[0] = '\0';
+}
+
+/* The warning checked last, its condition cleared (`how`) and a publish
+ * since: its words off the verdict document, its number kept, so nothing
+ * is relayed for it again and a controller that starts now relays none. */
+static void warning_off(const char *text, const char *how)
+{
+    char w[COOL_REASON_MAX], msg[240];
+    json_int_t ws = doc_warning(w, sizeof(w));
+    snprintf(msg, sizeof(msg), "\"%s\" off the verdict document once %s, its number kept", text, how);
+    CHECK(!w[0] && ws == warn_seq_seen, msg);
+}
+
+/* The verdict file as it stands: its warning and that warning's number. */
+static json_int_t file_warning(char *text, size_t len)
+{
+    json_t *d = json_load_file(VERDICT_FILE, 0, NULL);
+    const char *w = json_string_value(json_object_get(d, "warning"));
+    json_t *s = json_object_get(d, "warning_seq");
+    snprintf(text, len, "%s", w ? w : "");
+    json_int_t ws = json_is_integer(s) ? json_integer_value(s) : -1;
+    if (d)
+        json_decref(d);
+    return ws;
+}
+
+/* Two warnings raised before one publish: each goes out on a document of
+ * its own, under its own number, in order; neither is lost. */
+static void two_warnings_one_tick(loop_t *L)
+{
+    printf("two warnings in one tick: each on a document of its own, in order\n");
+    close_session(L);
+    run_idle_tick(L);
+    warn_notice("the first of two");
+    warn_notice("the second of two");
+    char w1[COOL_REASON_MAX], w2[COOL_REASON_MAX];
+    run_idle_tick(L);
+    json_int_t s1 = file_warning(w1, sizeof(w1));
+    run_idle_tick(L);
+    json_int_t s2 = file_warning(w2, sizeof(w2));
+    CHECK(!strcmp(w1, "the first of two") && !strcmp(w2, "the second of two") && s1 > warn_seq_seen &&
+          s2 > s1, "the first on the next document, the second on the one after, each under its own number");
+    warn_seq_seen = s2;
+    /* The second's condition clears while it waits: it is still carried
+     * once, then its words come off under its number. */
+    char w3[COOL_REASON_MAX];
+    warn_notice("the first of two more");
+    warn_notice("the second of two more");
+    warning_end("the second of two more");
+    run_idle_tick(L);
+    s1 = file_warning(w1, sizeof(w1));
+    run_idle_tick(L);
+    s2 = file_warning(w2, sizeof(w2));
+    run_idle_tick(L);
+    json_int_t s3 = file_warning(w3, sizeof(w3));
+    CHECK(!strcmp(w1, "the first of two more") && !strcmp(w2, "the second of two more") && s2 > s1 &&
+          !w3[0] && s3 == s2,
+          "a waiting warning whose condition cleared: carried once, then off the file, its number kept");
+    /* A warning raised after one that ended, before the next publish,
+     * does not inherit the end. */
+    warn_notice("an ended one");
+    run_idle_tick(L);
+    warning_end("an ended one");
+    warn_notice("one in force");
+    run_idle_tick(L);
+    run_idle_tick(L);
+    s1 = file_warning(w1, sizeof(w1));
+    CHECK(!strcmp(w1, "one in force") && s1 > s3,
+          "a warning raised after one that ended stays on the file, under its own number");
+    /* A repeat of a waiting warning whose condition cleared puts it back in
+     * force: carried, and kept after its publish. */
+    warn_notice("ahead of a repeat");
+    warn_notice("repeated while waiting");
+    warning_end("repeated while waiting");
+    warn_notice("repeated while waiting");
+    run_idle_tick(L);
+    run_idle_tick(L);
+    run_idle_tick(L);
+    json_int_t s4 = file_warning(w2, sizeof(w2));
+    CHECK(!strcmp(w2, "repeated while waiting") && s4 > s1,
+          "a waiting warning raised again after its end: in force, its words kept on the file");
+    warn_seq_seen = s4;
+    cool_notices_dismiss((unsigned)-1);
+}
+
 static int now_in_grace(void)
 {
-    return wall_s() < fan_grace_until;
+    return mono_s() < fan_grace_until;
 }
 
 /* The armed acknowledgment waits for the fans: with the exhaust under
@@ -1378,6 +1588,9 @@ static void window_own_ack_case(loop_t *L)
     cool_status_json(doc, sizeof(doc));
     CHECK(strstr(doc, "\"armed\":false") && verdict_has("\"armed\":false"),
           "a window /cool/status shows closed (a stale report): the acknowledgment off the file first");
+    cool_view_t view;
+    cool_view(&view);
+    CHECK(!view.armed, "the event stream's view reads a stale report's window closed, as /cool/status does");
     run_tick(L);
     run_tick(L);
     CHECK(!pub_armed_ack && rep_window != before,
@@ -1735,6 +1948,7 @@ static void diag_heater_lease(loop_t *L)
     close_session(L);
     run_idle_tick(L);
     CHECK(cool_diag_take() == 0, "a diagnostic takes the thermal hardware from an idle engine");
+    warned_as_notice("diagnostics own the thermal hardware");
     cool_diag_heater_pct(40);
     CHECK(get_long("thermal/heater_pwm") == 40L * 65535 / 100, "its heater write lands");
     /* The lease runs out: the kernel puts the duty to 0, and nothing here
@@ -1749,6 +1963,7 @@ static void diag_heater_lease(loop_t *L)
     run_idle_tick(L);
     CHECK(get_long("thermal/heater_pwm") == 0 && heater_pct == 0 && !strcmp(pub_phase, "idle"),
           "the release leaves the heater off and the engine idle");
+    warning_off("diagnostics own the thermal hardware", "the hardware is handed back");
 
     printf("diagnostics B. a tool's fans are taken back at the release: the phase's duties\n");
     CHECK(cool_diag_take() == 0, "a diagnostic takes the thermal hardware");
@@ -1779,6 +1994,10 @@ static void phases(loop_t *L)
     for (int i = 0; i < 3; i++)
         tick("idle", 0);
     CHECK(get_long("thermal/exhaust_pwm") == EXHAUST_COOL, "they stand while the kernel is busy");
+    CHECK(cool_quiet_hold_try(1, 0) == -2 && !quiet_held,
+          "a quiet hold asked for under the busy start's cooldown airflow is refused");
+    tick("idle", 0);
+    CHECK(get_long("thermal/exhaust_pwm") == EXHAUST_COOL, "and the airflow stands");
     machine_idle = 1;
     logbuf[0] = '\0';
     tick("idle", 0);
@@ -2113,7 +2332,7 @@ static void attention(loop_t *L)
     CHECK(!strcmp(pub_verdict, "OK") && pub_fire_ok && !led_red && led_released, "OK, fire free, the red out");
     CHECK(verdict_has("\"ack_wait\":false"), "and ack_wait is false again");
     cool_status_json(doc, sizeof(doc));
-    CHECK(strstr(doc, "\"notices\":[]") != NULL, "an acknowledged failure leaves no notice");
+    CHECK(cleared_notices() == 0, "an acknowledged failure leaves no notice");
     cool_status_json(doc, sizeof(doc));
     CHECK(strstr(doc, "\"standing\":false") != NULL, "the panel sees nothing standing");
 
@@ -2126,8 +2345,7 @@ static void attention(loop_t *L)
     close_session(L);
     run_idle_tick(L);
     CHECK(!strcmp(pub_verdict, "OK") && !led_red, "and leaves nothing to acknowledge");
-    cool_status_json(doc, sizeof(doc));
-    CHECK(strstr(doc, "\"notices\":[]") != NULL, "and no notice");
+    CHECK(cleared_notices() == 0, "and no notice");
 
     /* A fire: it ends with its session's tail, and the acknowledgment carries
      * it (fire blocked, motion free) until the panel's Acknowledge. */
@@ -2181,7 +2399,7 @@ static void attention(loop_t *L)
     }
     run_idle_tick(L);
     cool_status_json(doc, sizeof(doc));
-    CHECK(flamed && !strcmp(pub_verdict, "ACK") && led_red && strstr(doc, "\"notices\":[]"),
+    CHECK(flamed && !strcmp(pub_verdict, "ACK") && led_red && cleared_notices() == 0,
           "a flame still burning when the engine returns to idle needs the Acknowledge, no notice");
     CHECK(cool_attention_ack() == 0, "the acknowledgment takes it");
     for (int i = 1; i <= 4; i++) {
@@ -2294,6 +2512,9 @@ static void gate_warmup(loop_t *L)
     CHECK(get_long("thermal/heater_pwm") == 0 && heater_pct == 0,
           "a session that ends in its warm-up: the engine's heater off");
     close_session(L);
+    /* Counted from before the session opens: its first tick, where the
+     * fans first read their floors, is in the held warm-up too. */
+    int warmup_infos = log_fan_infos;
     settle_and_open(L);
     CHECK(cool_state == Cool_Warmup, "the next session holds its warm-up again");
     for (int i = 0; i < WARMUP_WIN + 10; i++)
@@ -2307,8 +2528,8 @@ static void gate_warmup(loop_t *L)
     for (int i = 0; i < WARMUP_WIN - 1; i++)
         run_tick(L);
     CHECK(cool_state == Cool_Warmup, "the minute's minimum still under the gate: held");
-    CHECK(!log_has("fans at their floors in the armed window"),
-          "no fan is judged in a warm-up, and nothing says they are up");
+    CHECK(log_fan_infos == warmup_infos,
+          "no fan is judged in a warm-up: no line about the fans is said in the held warm-up");
     /* The exhaust has not spun up when the release writes its run duty:
      * the release tick permits fire and must not acknowledge the window,
      * which waits for the run's fans to read their floors. */
@@ -2327,7 +2548,8 @@ static void gate_warmup(loop_t *L)
     CHECK(!pub_armed_ack, "the exhaust still under its floor: no acknowledgment");
     put_long("thermal/tach_exhaust", 300);
     run_tick(L);
-    CHECK(pub_armed_ack, "the exhaust at its floor: acknowledged");
+    CHECK(pub_armed_ack && log_fan_infos > warmup_infos,
+          "the exhaust at its floor: acknowledged, and the fans' line said in the run");
     close_session(L);
     L->bulk_c = 0.0;
     kv[0] = "cool_temp_min"; kv[1] = "0"; kv[2] = "cool_temp_start"; kv[3] = "0"; kv[4] = NULL;
@@ -2384,14 +2606,14 @@ static void diag_keeps_attention(loop_t *L)
     CHECK(cool_diag_take() == 0, "a diagnostic takes over under it");
     run_idle_tick(L);
     run_idle_tick(L);
-    CHECK(attn_latched && attn_live && attn_notice_n == 0 && led_red,
+    CHECK(attn_latched && attn_live && cleared_notices() == 0 && led_red,
           "the cause still counts as live: red, and no notice says it cleared");
     CHECK(cool_attention_ack() == -1, "and it cannot be acknowledged away");
     cool_diag_release();
     L->dead_down = 0;
     for (int i = 0; i < SENSOR_FAIL_CAP; i++)
         run_idle_tick(L);
-    CHECK(!strcmp(pub_verdict, "OK") && !led_red && attn_notice_n == 1,
+    CHECK(!strcmp(pub_verdict, "OK") && !led_red && cleared_notices() == 1,
           "the sensor back after the diagnostic: released then, with its notice");
     cool_notices_dismiss((unsigned)-1);
     attn_keep = 0;
@@ -2715,7 +2937,8 @@ static void crash_watch_stands_down(loop_t *L)
     run_tick(L);
     CHECK(!crash_w.alert && !strcmp(pub_accel_watch, "off"),
           "the third: the watch is down for the session, and its alert went with it");
-    CHECK(!strcmp(pub_verdict, "ACK") && !pub_fire_ok && pub_hold && attn_notice_n == 0,
+    warned_as_notice("head accelerometer stopped answering - crash watch down for this session");
+    CHECK(!strcmp(pub_verdict, "ACK") && !pub_fire_ok && pub_hold && cleared_notices() == 0,
           "nothing saw the head sit quiet: ACK, fire blocked, the window held, no notice of a clearing");
     CHECK(cool_attention_ack() == 0, "the Acknowledge is taken");
     run_tick(L);
@@ -2726,6 +2949,7 @@ static void crash_watch_stands_down(loop_t *L)
      * session alone: the next session's window claims the handle again,
      * opening it when it is gone, and arms. */
     close_session(L);
+    warning_off("head accelerometer stopped answering", "its session ends");
     crash_open_fail = 1;
     int opens = crash_open_calls;
     open_session(L);
@@ -2734,11 +2958,37 @@ static void crash_watch_stands_down(loop_t *L)
     CHECK(!crash_armed_fake && !strcmp(pub_accel_watch, "off") && crash_open_calls == opens + 1,
           "the handle is gone and does not open at the window: the watch is off for the session, "
           "tried once");
+    warned_as_notice("head accelerometer not answering - crash watch off for this session");
+    open_session(L);                    /* the next window: the same warning, at once again */
+    for (int i = 0; i < 3; i++)
+        run_tick(L);
+    warned_again("head accelerometer not answering - crash watch off for this session");
+    /* A notice's reason goes into the panel's JSON whatever its words. */
+    char wb[COOL_REASON_MAX], wa[COOL_REASON_MAX];
+    json_int_t sb = doc_warning(wb, sizeof(wb));
+    pthread_mutex_lock(&mu);
+    notice_add("SENSOR", "the \"lid IR\" \\ read", 1.0, 2.0);
+    json_t *esc = json_loads(pub_notices, 0, NULL);
+    pthread_mutex_unlock(&mu);
+    CHECK(esc && json_array_size(esc) == (size_t)attn_notice_n,
+          "a cleared notice whose reason carries a quote and a backslash is valid JSON");
+    if (esc)
+        json_decref(esc);
+    /* Only a warning goes on the verdict file: a cleared notice moves
+     * neither its words nor its number, now or at the next publish. */
+    json_int_t sa = doc_warning(wa, sizeof(wa));
+    run_tick(L);
+    char wt[COOL_REASON_MAX];
+    json_int_t st = doc_warning(wt, sizeof(wt));
+    CHECK(sb == warn_seq_seen && sa == sb && st == sb && !strcmp(wa, wb) && !strcmp(wt, wb),
+          "a cleared notice leaves the verdict document's warning and its number as they were");
+    cool_notices_dismiss((unsigned)-1);
     crash_open_fail = 0;
     crash_arm_fail = 1;
     open_session(L);
     CHECK(!crash_armed_fake && !strcmp(pub_accel_watch, "off"),
           "the next session's window opens it and the arm fails: off for that session");
+    warned_as_notice("head accelerometer arm failed - crash watch off for this session");
     crash_arm_fail = 0;
     open_session(L);
     CHECK(crash_armed_fake && !strcmp(pub_accel_watch, "armed"),
@@ -2843,6 +3093,38 @@ static void nonfinite_tunables(loop_t *L)
           "padded, too long, out of range, a correction past 5 C: each default stands, no gate off");
     kv[0] = NULL;
     conf_reload();
+
+    printf("gates E2. a GFCOOL_ override past its setting's legal range, or breaking a check between keys, is warned of at the start, and stands\n");
+    /* The range is the settings route's: gates.c's table for a gate key,
+     * cool.h's for the rest (cool_intake_fans takes 1 or 2). */
+    static const char *const env[][2] = {
+        { "GFCOOL_TEMP_MAX", "70" }, { "GFCOOL_INTAKE_FANS", "3" }, { "GFCOOL_TEMP_RESUME", "59" },
+        { "GFCOOL_TEC_PRESENT", "0.5" }, { "GFCOOL_COOLDOWN_MAX_S", "5e3" }, { "GFCOOL_FIRE_Q1_ALERT", "700" },
+        { "GFCOOL_COOLDOWN_S", "2000" },
+    };
+    for (size_t i = 0; i < sizeof(env) / sizeof(env[0]); i++)
+        setenv(env[i][0], env[i][1], 1);
+    logbuf[0] = '\0';
+    int warns = log_warns;
+    cool_init();
+    for (size_t i = 0; i < sizeof(env) / sizeof(env[0]); i++)
+        unsetenv(env[i][0]);
+    CHECK(log_warns - warns >= 6 && log_has("GFCOOL_TEMP_MAX=70") && log_has("GFCOOL_INTAKE_FANS=3")
+          && log_has("GFCOOL_TEC_PRESENT=0.5") && log_has("GFCOOL_COOLDOWN_MAX_S=5e3")
+          && log_has("GFCOOL_COOLDOWN_S=2000"),
+          "GFCOOL_TEMP_MAX=70 (legal 5 to 60), GFCOOL_INTAKE_FANS=3 (1 or 2), GFCOOL_TEC_PRESENT=0.5 (whole "
+          "numbers), GFCOOL_COOLDOWN_MAX_S=5e3 (applied as 5) and GFCOOL_COOLDOWN_S=2000 (0 to 1800): each "
+          "warned of, by name");
+    CHECK(!log_has("GFCOOL_TEMP_RESUME") && !log_has("GFCOOL_FIRE_Q1_ALERT="),
+          "GFCOOL_TEMP_RESUME=59, its range's upper end, and GFCOOL_FIRE_Q1_ALERT=700, inside its range: no range warning");
+    CHECK(log_has("cool_fire_q1_alert must be below cool_fire_q1_critical"),
+          "the fire alert over its critical level breaks a check between keys: warned of");
+    CHECK(temp_max_c == 70.0f && intake_fans == 3 && temp_resume_c == 59.0f && fire_q1_alert == 700.0f,
+          "and each override stands");
+    for (size_t i = 0; i < sizeof(tunables) / sizeof(tunables[0]); i++)
+        tunables[i].env_set = 0;
+    cool_init();
+    CHECK(temp_max_c == TEMP_MAX_C_DEFAULT && intake_fans == 2, "the variables gone: the defaults again");
 }
 
 static void tec(loop_t *L)
@@ -3480,6 +3762,78 @@ static void lid_ir_all(long v)
     }
 }
 
+/* pic/snapshot as the kernel packs it (picsnap.h): the read's time age_s
+ * before the engine's clock, water_temp_1 at water_1, water_temp_2 as its
+ * attribute reads, the four lid IR channels at ir. */
+static void put_snapshot(double age_s, long water_1, long ir)
+{
+    long reg[PICSNAP_REGS] = { 0 };
+    unsigned char b[PICSNAP_LEN];
+    reg[1] = water_1;
+    reg[2] = get_long("pic/water_temp_2");
+    for (int i = 5; i <= 8; i++)
+        reg[i] = ir;
+    unsigned long long t = (unsigned long long)llround((fake_now - age_s) * 1e9);
+    for (int i = 0; i < 8; i++)
+        b[i] = (unsigned char)(t >> (8 * i));
+    for (int i = 0; i < PICSNAP_REGS; i++) {
+        b[8 + 2 * i] = (unsigned char)(reg[i] & 0xff);
+        b[9 + 2 * i] = (unsigned char)(reg[i] >> 8);
+    }
+    FILE *f = fopen(GF_SYSFS "pic/snapshot", "wb");
+    if (f) {
+        fwrite(b, 1, sizeof(b), f);
+        fclose(f);
+    }
+}
+
+/* One armed run tick with a snapshot read age_s before it. */
+static void snapshot_tick(loop_t *L, double age_s, long water_1, long ir)
+{
+    loop_tick(L);
+    fake_now += 1.0;
+    put_snapshot(age_s, water_1, ir);
+    cool_state_report("run", 1, -1, -1, -1, NULL);
+    engine_tick();
+}
+
+/* The tick's PIC readings come from the sampler's snapshot while it is
+ * current, and from the attributes once it is older than 100 ms: the
+ * snapshot and the attributes disagree, and the verdicts show which was
+ * judged (the fire watch's lid IR, read_temp's coolant). */
+static void pic_snapshot(loop_t *L)
+{
+    printf("D8. the tick's PIC readings: a current snapshot is judged over the attributes, one 200 ms old is not\n");
+    close_session(L);
+    lid_ir_all(100);
+    stops = 0;
+    settle_and_open(L);
+    snapshot_tick(L, 0.010, 0, 900);
+    int shorted = short_alarm;
+    snapshot_tick(L, 0.010, 0, 900);
+    CHECK(shorted && fire_alarm,
+          "a snapshot 10 ms old with water_temp_1 at count 0 and the lid IR at 900, the attributes clean: "
+          "the short in its tick, FIRE at the second");
+    unlink(GF_SYSFS "pic/snapshot");
+    close_session(L);
+    stops = 0;
+    long clean = get_long("pic/water_temp_1");
+    settle_and_open(L);
+    L->fix_down = 0;
+    lid_ir_all(900);
+    snapshot_tick(L, 0.200, clean, 100);
+    shorted = short_alarm;
+    snapshot_tick(L, 0.200, clean, 100);
+    CHECK(shorted && fire_alarm,
+          "a snapshot 200 ms old reading clean, the attributes at count 0 and 900: the attributes judged, "
+          "the short and FIRE");
+    unlink(GF_SYSFS "pic/snapshot");
+    L->fix_down = -1;
+    lid_ir_all(100);
+    close_session(L);
+    stops = 0;
+}
+
 /* The holds the machine waits out on its own light nothing and leave
  * nothing to acknowledge: the warm-up, a cold loop and an extension's hold,
  * each the only cause in its session (a hot loop is the attention case's). */
@@ -3911,14 +4265,20 @@ static void recorder_warnings(loop_t *L)
     run_tick(L);
     run_tick(L);
     CHECK(events == ev + 1, "a power-good drop in the armed window");
+    warned_as_notice("laser supply power-good dropped during the armed window");
     put_long("cnc/laser_pgood_sampled", pgood);
     ev = events;
+    snprintf(reason_at_fault, sizeof(reason_at_fault), "(none)");
+    fflog_hook = note_reason_at_fault;
     put_long("cnc/faults", 4);
     run_tick(L);
     run_tick(L);
     put_long("cnc/faults", 0);
     run_tick(L);
+    fflog_hook = NULL;
     CHECK(events == ev + 1, "a stepper driver fault in the session");
+    CHECK(strcmp(reason_at_fault, "(none)") && !strstr(reason_at_fault, "stepper driver fault"),
+          "and the fault, which changes no verdict, is logged without taking the published reason");
     ev = events;
     throttle_stub = 1;
     run_tick(L);
@@ -3927,6 +4287,7 @@ static void recorder_warnings(loop_t *L)
     run_tick(L);
     CHECK(events == ev + 1, "a CPU throttle");
     close_session(L);
+    warning_off("laser supply power-good dropped during the armed window", "its session ends");
     kv[0] = "cool_cooldown_max_s"; kv[1] = "5"; kv[2] = NULL;
     settle_and_open(L);
     L->bulk_c = 9.7;                    /* over the resume line once the run airflow's offset is gone */
@@ -3967,6 +4328,270 @@ static void retired_tunables(void)
  * order shows. The TEC goes off before the engine's join (an engine that
  * hangs never returns from it) and again after it (a tick in flight wrote
  * it on). Last: the engine is not started again. */
+/* One run tick whose report carries a job's header limits. */
+static void run_tick_lim(loop_t *L, const cool_limits_t *lim)
+{
+    loop_tick(L);
+    fake_now += 1.0;
+    cool_state_report("run", 1, -1, -1, -1, lim);
+    engine_tick();
+}
+
+/* Idle ticks from a session's end until the phase is `want` (or idle). */
+static void tick_until_phase(loop_t *L, cool_state_t want)
+{
+    for (int i = 0; i < 60 && cool_state != want && cool_state != Cool_Idle; i++) {
+        loop_tick(L);
+        tick("idle", 0);
+    }
+}
+
+/* The gates at their edges: each a rule the cases above reach only from
+ * one side. The upstream sensor is pinned to a count (fix_up) where a
+ * case needs a temperature exactly. */
+static void gate_edges(loop_t *L)
+{
+    void (*hook_was)(const char *) = cool_fail_tier_stop;
+    cool_fail_tier_stop = fake_stop;
+
+    printf("edges A. a job's header ceiling only tightens the local one, and the resume gate follows it down; "
+           "a header floor only raises the local one\n");
+    close_session(L);
+    kv[0] = "cool_temp_start"; kv[1] = "0"; kv[2] = NULL;      /* the warm-up gate off */
+    settle_and_open(L);
+    cool_limits_t tight = { 25.0, -1, -1, -1, -1 }, loose = { 40.0, -1, -1, -1, -1 }, low = { -1, 2.0, -1, -1, -1 };
+    L->fix_up = raw_for(26.0);
+    run_tick_lim(L, &tight);
+    run_tick_lim(L, &tight);
+    CHECK(over_temp_gate && !strcmp(pub_verdict, "OVERTEMP"), "a header ceiling of 25 C under the local 33: OVERTEMP at 26 C");
+    L->fix_up = raw_for(24.0);
+    run_tick_lim(L, &tight);
+    CHECK(over_temp_gate, "at 24 C still OVERTEMP: the resume gate follows the ceiling down to 23 C");
+    L->fix_up = raw_for(22.0);
+    run_tick_lim(L, &tight);
+    CHECK(!over_temp_gate, "at 22 C released");
+    L->fix_up = raw_for(34.0);
+    run_tick_lim(L, &loose);
+    run_tick_lim(L, &loose);
+    CHECK(over_temp_gate, "a header ceiling of 40 C over the local 33: OVERTEMP at 34 C all the same");
+    L->fix_up = raw_for(4.0);
+    run_tick_lim(L, &low);
+    run_tick_lim(L, &low);
+    CHECK(cold_gate && !strcmp(pub_verdict, "COLD"), "a header floor of 2 C under the local 5: COLD at 4 C all the same");
+    L->fix_up = -1;
+    close_session(L);
+
+    printf("edges B. the ceiling's hysteresis; the floor's, and COLD holds\n");
+    settle_and_open(L);
+    L->fix_up = raw_for(34.0);
+    run_tick(L);
+    CHECK(over_temp_gate, "34 C: OVERTEMP");
+    L->fix_up = raw_for(32.0);
+    run_tick(L);
+    CHECK(over_temp_gate, "32 C, between the resume gate and the ceiling: still OVERTEMP");
+    L->fix_up = raw_for(30.0);
+    run_tick(L);
+    CHECK(!over_temp_gate, "30 C, under the resume gate: released");
+    L->fix_up = raw_for(4.0);
+    run_tick(L);
+    CHECK(cold_gate && pub_hold && !pub_fire_ok, "4 C: COLD, fire blocked, and the hold stands");
+    L->fix_up = raw_for(5.5);
+    run_tick(L);
+    CHECK(cold_gate, "5.5 C, within a degree of the floor: still COLD");
+    L->fix_up = raw_for(6.5);
+    run_tick(L);
+    CHECK(!cold_gate, "6.5 C: released");
+    L->fix_up = -1;
+    close_session(L);
+
+    printf("edges C. the critical line is at or over: a reading of exactly cool_temp_critical_c is CRITICAL\n");
+    settle_and_open(L);
+    degc_exact_raw = 900;
+    degc_exact_c = TEMP_CRITICAL_C_DEFAULT;
+    L->fix_up = 900;
+    run_tick(L);
+    CHECK(critical_alarm && !strcmp(pub_verdict, "CRITICAL"), "exactly 38.0 C in a run: CRITICAL");
+    degc_exact_raw = -1;
+    L->fix_up = -1;
+    close_session(L);
+    kv[0] = NULL;
+
+    printf("edges D. the fire watch: the second quartile is the second-lowest channel, a breach must stand two "
+           "ticks, the watch runs through the thermal phase, and FIRE stands through the smoke phase\n");
+    close_session(L);
+    lid_ir_all(100);
+    stops = 0;
+    settle_and_open(L);
+    put_long("pic/lid_ir_1", 100); put_long("pic/lid_ir_2", 700);
+    put_long("pic/lid_ir_3", 1023); put_long("pic/lid_ir_4", 1023);
+    run_tick(L);
+    run_tick(L);
+    CHECK(flame_alert && !fire_alarm && !strcmp(pub_verdict, "FLAME") && stops == 0,
+          "channels 100, 700, 1023, 1023: FLAME (the second quartile past its alert), not FIRE");
+    lid_ir_all(100);
+    for (int i = 0; i < FIRE_CLEAR_TICKS; i++)      /* the alert clears on clean ticks */
+        run_tick(L);
+    CHECK(!flame_alert, "and clears on clean readings");
+    put_long("pic/lid_ir_1", 100); put_long("pic/lid_ir_2", 200);
+    put_long("pic/lid_ir_3", 1000); put_long("pic/lid_ir_4", 1000);
+    for (int i = 0; i < 3; i++)
+        run_tick(L);
+    CHECK(!flame_alert && !fire_alarm && !strcmp(pub_verdict, "OK"), "channels 100, 200, 1000, 1000 (two lit): no FLAME");
+    lid_ir_all(900);
+    run_tick(L);
+    lid_ir_all(100);
+    run_tick(L);
+    CHECK(!fire_alarm && stops == 0 && pub_fire_ok, "one tick over the critical quartile, then a clean one: no FIRE");
+    lid_ir_all(300);
+    run_tick(L);
+    lid_ir_all(100);
+    run_tick(L);
+    CHECK(!flame_alert && pub_fire_ok, "one tick over the alert quartile, then a clean one: no FLAME");
+    close_session(L);
+    kv[0] = "cool_temp_resume"; kv[1] = "10"; kv[2] = NULL;    /* the loop's 21 C keeps the thermal phase */
+    settle_and_open(L);
+    session_end_tick(L);
+    tick_until_phase(L, Cool_Thermal);
+    int thermal = cool_state == Cool_Thermal;
+    lid_ir_all(900);
+    loop_tick(L);
+    tick("idle", 0);
+    loop_tick(L);
+    tick("idle", 0);
+    CHECK(thermal && fire_alarm && !strcmp(pub_verdict, "FIRE") && stops == 1,
+          "a fire signal in the thermal phase: FIRE, the controller ended");
+    lid_ir_all(100);
+    close_session(L);
+    kv[0] = NULL;
+    stops = 0;
+    settle_and_open(L);
+    lid_ir_all(900);
+    run_tick(L);
+    run_tick(L);
+    lid_ir_all(100);
+    session_end_tick(L);
+    int fire_in_smoke = cool_state == Cool_Smoke;
+    for (int i = 0; i < 5 && cool_state == Cool_Smoke; i++) {
+        loop_tick(L);
+        tick("idle", 0);
+        fire_in_smoke &= fire_alarm && !strcmp(pub_verdict, "FIRE");
+    }
+    CHECK(fire_in_smoke, "FIRE in the run: FIRE stands through the smoke phase");
+    close_session(L);
+
+    printf("edges E. the thermal phase stays while the kernel still plays\n");
+    kv[0] = "cool_cooldown_max_s"; kv[1] = "3"; kv[2] = NULL;
+    settle_and_open(L);
+    put("cnc/state", "running\n");
+    session_end_tick(L);
+    tick_until_phase(L, Cool_Thermal);
+    for (int i = 0; i < 10; i++) {
+        loop_tick(L);
+        tick("idle", 0);
+    }
+    CHECK(cool_state == Cool_Thermal, "recovered and past its time, the kernel running: still the thermal phase");
+    put("cnc/state", "idle\n");
+    tick_until_phase(L, Cool_Idle);
+    CHECK(cool_state == Cool_Idle, "and idle once the kernel is");
+    kv[0] = NULL;
+    close_session(L);
+
+    printf("edges F. the TEC's hysteresis and its clamp at the coolant floor\n");
+    kv[0] = "cool_tec_present"; kv[1] = "1"; kv[2] = "cool_tec_on_c"; kv[3] = "15";
+    kv[4] = "cool_tec_off_c"; kv[5] = "13"; kv[6] = NULL;
+    settle_and_open(L);
+    run_tick(L);
+    CHECK(get_long("thermal/tec_on") == 1, "the loop at 21 C over the 15 C on: TEC on");
+    L->fix_up = raw_for(14.0);
+    run_tick(L);
+    CHECK(get_long("thermal/tec_on") == 1, "14 C, between off and on: still on");
+    L->fix_up = raw_for(12.0);
+    run_tick(L);
+    CHECK(get_long("thermal/tec_on") == 0, "12 C, under the off: off");
+    L->fix_up = -1;
+    close_session(L);
+    kv[6] = "cool_temp_min"; kv[7] = "20"; kv[8] = NULL;
+    for (int i = 0; i < TEC_DWELL_S + 5; i++)   /* past the dwell after the last switch */
+        run_idle_tick(L);
+    settle_and_open(L);
+    L->fix_up = raw_for(20.5);
+    for (int i = 0; i < 3; i++)
+        run_tick(L);
+    CHECK(!cold_gate && get_long("thermal/tec_on") == 0,
+          "20.5 C, within a degree of a 20 C floor, over the TEC's on: the TEC off");
+    L->fix_up = -1;
+    kv[0] = NULL;
+    close_session(L);
+
+    printf("edges G. the quiet hold goes with a session that opens unarmed\n");
+    run_idle_tick(L);
+    CHECK(cool_quiet_hold(1) == 0 && quiet_held, "a quiet hold at idle");
+    L->session = 1;
+    tick_unarmed_run(L);
+    CHECK(!quiet_held, "a run session that opens with its window closed: released");
+    close_session(L);
+
+    printf("edges H. the armed acknowledgment waits for the floor, not half of it\n");
+    put_long("thermal/tach_exhaust", 6250000);      /* 4800 rpm: over half the 6400 floor, under it */
+    for (int i = 0; i < 20; i++)
+        run_idle_tick(L);
+    L->session = 1;
+    int acked = 0;
+    for (int i = 0; i < 10; i++) {
+        run_tick(L);
+        acked |= pub_armed_ack;
+    }
+    CHECK(!acked, "the exhaust at 4800 rpm: no acknowledgment");
+    put_long("thermal/tach_exhaust", 300);
+    close_session(L);
+
+    printf("edges I. fire needs a live report; a report's air-assist duty past 1023 is no duty\n");
+    settle_and_open(L);
+    run_tick(L);
+    int ok_before = pub_fire_ok;
+    for (int i = 0; i < 6; i++) {
+        loop_tick(L);
+        fake_now += 1.0;
+        engine_tick();
+    }
+    CHECK(ok_before && !pub_fire_ok, "an armed session whose reports stop: fire blocked at 6 s");
+    close_session(L);
+    settle_and_open(L);
+    loop_tick(L);
+    fake_now += 1.0;
+    cool_state_report("run", 1, 5000, -1, -1, NULL);
+    engine_tick();
+    CHECK(get_long("head/air_assist_pwm") != 5000 && get_long("head/air_assist_pwm") <= 1023,
+          "a report's air assist of 5000: the machine's run duty, not 5000");
+    close_session(L);
+
+    printf("edges J. a fresh engine safes nothing before its first report; its start puts the heater off; "
+           "its stop under a live job leaves the fans and the verdict file\n");
+    put("cnc/state", "running\n");
+    put_long("cnc/stop", 0);
+    put_long("thermal/heater_pwm", 40);
+    cool_init();
+    CHECK(get_long("thermal/heater_pwm") == 0, "the engine's start: the heater at 0");
+    for (int i = 0; i < 3; i++) {
+        fake_now += 1.0;
+        engine_tick();
+    }
+    CHECK(get_long("cnc/stop") == 0, "no report yet, the kernel running: no stop written");
+    put("cnc/state", "idle\n");
+    settle_and_open(L);
+    run_tick(L);
+    machine_idle = 0;
+    long ex = get_long("thermal/exhaust_pwm");
+    engine_run = 1;
+    cool_shutdown();
+    CHECK(ex == EXHAUST_RUN && get_long("thermal/exhaust_pwm") == EXHAUST_RUN && access(VERDICT_FILE, F_OK) == 0,
+          "the stop under a live job: the run fans and the verdict file left as they were");
+    machine_idle = 1;
+    cool_init();
+    close_session(L);
+    cool_fail_tier_stop = hook_was;
+}
+
 static void shutdown_order(loop_t *L)
 {
     printf("the shutdown: the flow watch stopped first, then the engine's heater off; the TEC off before the join and after\n");
@@ -4910,6 +5535,31 @@ int main(void)
     printf("R0. a fresh engine releases the latch hold the final close left\n");
     tick("idle", 0);
     CHECK(get_long("cnc/laser_latch_cooling") == 0, "the engine's own hold released at its first tick");
+
+    printf("R1. the PIC's health in this log, beside the verdict its readings give\n");
+    logbuf[0] = '\0';
+    put_long("pic/errors", 5);              /* the sampler's reads fail */
+    for (int i = 0; i < 11; i++) {
+        fake_now += 1.0;
+        tick("idle", 0);
+    }
+    CHECK(log_has("PIC stopped answering"), "failed reads that grew: the PIC named as not answering");
+    for (int i = 0; i < 11; i++) {
+        fake_now += 1.0;
+        tick("idle", 0);
+    }
+    CHECK(log_has("PIC answers again"), "and once the count stands still, answering again");
+    put_long("pic/errors", 0);
+    /* The verdict file that cannot land: the readers refuse the aging one
+     * and every job holds, so its first failure and its recovery are said. */
+    mkdir(VERDICT_DIR "/.cooling.state.tmp", 0755);
+    tick("idle", 0);
+    tick("idle", 0);
+    CHECK(log_has("verdict file cannot be written") && !log_has("written again"),
+          "a verdict that cannot be written is said, once, with its cause");
+    rmdir(VERDICT_DIR "/.cooling.state.tmp");
+    tick("idle", 0);
+    CHECK(log_has("verdict file is written again"), "and its recovery");
     /* The fan writes and the intakes fitted run on a loop at rest; the
      * tree is laid again after them. */
     fan_writes();
@@ -5175,8 +5825,31 @@ int main(void)
     CHECK(heater_pct == 0 && get_long("thermal/heater_pwm") == 0 && cool_state == Cool_Warmup &&
           !strcmp(pub_verdict, "WARMUP") && strstr(pub_reason, "heater off after 30 min"),
           "30 min of warm-up heat: the heater off for good, the hold stays and says why");
+    warned_as_notice("warm-up stalled");
     run_tick(&L);
     CHECK(heater_pct == 0, "and it stays off");
+    /* The bulk reaches the gate after all: the warm-up completes, and the
+     * stall's warning is over. */
+    L.bulk_c = 9.0;
+    for (int i = 0; i < WARMUP_WIN + 2 && cool_state == Cool_Warmup; i++)
+        run_tick(&L);
+    CHECK(cool_state == Cool_Run, "the bulk at the gate: the warm-up completes");
+    warning_off("warm-up stalled", "the warm-up completes");
+    L.bulk_c = 0.0;
+    /* A warm-up that stalls again, and its session ends before it
+     * completes: the stall's warning ends with the session. */
+    open_session(&L);
+    run_tick(&L);
+    run_tick(&L);
+    fake_now += (double)WARMUP_STALL_S + 1.0;
+    run_tick(&L);
+    char wst[COOL_REASON_MAX];
+    json_int_t sst = doc_warning(wst, sizeof(wst));
+    CHECK(cool_state == Cool_Warmup && strstr(wst, "warm-up stalled"),
+          "a warm-up stalled again: its warning on the verdict document");
+    warn_seq_seen = sst;
+    close_session(&L);
+    warning_off("warm-up stalled", "its session ends in the warm-up");
     kv[0] = NULL;
     close_session(&L);
     CHECK(cool_quiet_hold_try(1, 1) == 0 && quiet_pump_held, "idle again: the route takes a pump hold");
@@ -5220,6 +5893,7 @@ int main(void)
     CHECK(get_long("cnc/stop") == 1 && get_long("cnc/laser_latch_cooling") == 1,
           "silence while armed: motion stopped and the engine's own latch hold locked");
     CHECK(events == ev0 + 1, "and the flight recorder is asked for the minutes around it, once");
+    warned_as_notice("controller went silent - standing down");
     put("cnc/stop", "0\n");
     put("cnc/laser_latch_cooling", "0\n");
     fake_now += 1.0;
@@ -5270,6 +5944,8 @@ int main(void)
     run_tick(&L);
     CHECK(get_long("cnc/laser_latch_cooling") == 0 && latch_at_verdict == 0,
           "a fresh report: the hold released, and released before the verdict was written");
+    run_tick(&L);
+    warning_off("controller went silent - standing down", "a fresh report comes");
     close_session(&L);
 
     /* The state is read every tick, so its 5 s run on wall time: a later
@@ -5337,12 +6013,19 @@ int main(void)
         CHECK(said_at >= 0 && said_at <= 5, "taken as not running 5 s after the first failed read");
         CHECK(thermal_seen && left >= 0 && left < 400 && log_has("timed out"),
               "the thermal phase times out on its 300 s, and the engine is idle");
+        warned_as_notice("thermal cooldown timed out above the resume gate");
+        run_idle_tick(&L);
+        char wc[COOL_REASON_MAX];
+        CHECK(doc_warning(wc, sizeof(wc)) == warn_seq_seen && strstr(wc, "thermal cooldown timed out"),
+              "the coolant still over the resume gate: the warning stays on the verdict document");
         put("cnc/state", "idle\n");
         L.bulk_c = bulk_was;
         close_session(&L);
+        warning_off("thermal cooldown timed out above the resume gate", "the coolant reads under the resume gate");
     }
 
     diag_heater_lease(&L);
+    two_warnings_one_tick(&L);
 
     printf("N. the fail tiers end the controller through the supervisor, once\n");
     cool_fail_tier_stop = fake_stop;
@@ -5653,6 +6336,8 @@ int main(void)
     no_engine_heat(&L);
     emission_tier(&L);
     recorder_warnings(&L);
+    gate_edges(&L);
+    pic_snapshot(&L);
     retired_tunables();
     shutdown_order(&L);
 

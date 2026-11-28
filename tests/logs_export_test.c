@@ -122,6 +122,7 @@ static int has(const char *data, size_t len, const char *s)
 
 int main(void)
 {
+    setenv("FORGECTRL_HOST_TEST", "1", 1);
     if (!mkdtemp(dir)) {
         printf("FAIL mkdtemp\n");
         return 1;

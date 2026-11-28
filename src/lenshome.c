@@ -78,21 +78,18 @@
 #define SWEEP_SLACK_HALF_STEPS 14
 /* The most full steps either sweep takes, the same for every head: 25. */
 #define MAX_SWEEP_STEPS ((TRAVEL_HALF_STEPS + SWEEP_SLACK_HALF_STEPS + 1) / 2)
+_Static_assert(MAX_SWEEP_STEPS == LENSHOME_MAX_SWEEP_STEPS, "the setup checks' bound is this one");
 /* The factory path's step cadence. Fast enough that a healthy hunt costs
  * a few seconds, slow enough that the carriage never loses a step. */
 #define STEP_DELAY_US   180000
 
-/* Host tests point the head's sysfs at a scratch tree and shorten the
- * cadence, through the test hooks GF_SYSFS_DIR and GF_LENS_STEP_US, which
- * only a host-test run honors (testhook.h): on a machine both are the real
- * ones whatever the environment says. */
-static const char *sysfs_dir(void)
-{
-    const char *d = ff_test_hook("GF_SYSFS_DIR");
-    return d ? d : "/sys/glowforge";
-}
+/* Host tests point the module's sysfs at a scratch tree (paths.h) and
+ * shorten the cadence through the test hook GF_LENS_STEP_US, which only a
+ * host-test run honors (testhook.h): on a machine both are the real ones
+ * whatever the environment says. */
 
-static unsigned step_delay_us(void)
+/* lenshome.h. */
+unsigned lenshome_step_delay_us(void)
 {
     const char *d = ff_test_hook("GF_LENS_STEP_US");
     if (d) {
@@ -105,7 +102,7 @@ static unsigned step_delay_us(void)
 
 static void attr_path(char *buf, size_t len, const char *attr)
 {
-    snprintf(buf, len, "%s/%s", sysfs_dir(), attr);
+    snprintf(buf, len, "%s%s", ff_sysfs_root(), attr);
 }
 
 static int wr_attr(const char *attr, const char *val)
@@ -158,7 +155,7 @@ static int sweep_until(int want, int *steps_out, int (*stop)(void))
             break;
         if (wr_attr(ATTR_Z_STEP, dir) != 0)
             return -2;
-        usleep(step_delay_us());
+        usleep(lenshome_step_delay_us());
     }
     return -1;
 }

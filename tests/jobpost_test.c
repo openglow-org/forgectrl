@@ -56,7 +56,21 @@
 static int fails;
 #define CHECK(cond, ...) do { if (!(cond)) { fails++; printf("FAIL: " __VA_ARGS__); printf("\n"); } } while (0)
 
-#define PORT 18471
+/* The listener's port: one the kernel gives (bound and let go here), never
+ * a fixed one another test may hold (host_setup.sh's stand-in has 18471). */
+static int PORT;
+static int free_port(void)
+{
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in a = { .sin_family = AF_INET };
+    socklen_t al = sizeof(a);
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int p = fd >= 0 && bind(fd, (struct sockaddr *)&a, sizeof(a)) == 0 &&
+            getsockname(fd, (struct sockaddr *)&a, &al) == 0 ? ntohs(a.sin_port) : 0;
+    if (fd >= 0)
+        close(fd);
+    return p;
+}
 #define BOUNDARY "jobpostTestBoundary7f3"
 
 static char rundir[128], staged[192];
@@ -293,6 +307,10 @@ int main(void)
     }
     setenv("GF_RUN_DIR", rundir, 1);
     setenv("FFLOG_SOCK", "/nonexistent/jobpost_test", 1);
+    if (!(PORT = free_port())) {
+        printf("no free port\n");
+        return 2;
+    }
     snprintf(staged, sizeof(staged), "%s/job.upload", rundir);
 
     struct _u_instance inst;

@@ -34,4 +34,15 @@ void stopsig_wait(void);
  * other file in src/ calls fork() (tests/test_routes.py holds it so). */
 pid_t stopsig_fork(void);
 
+/* The descriptor numbers a child can hold: the soft RLIMIT_NOFILE, at most
+ * 65536 (main raises it to 4096). Read before the fork. */
+int stopsig_fd_ceiling(void);
+
+/* In a forked child, before its exec: nothing of forgectrl's goes along.
+ * Every descriptor from 3 up is closed, by close_range, or where that is
+ * refused one by one up to ceiling (stopsig_fd_ceiling, read before the
+ * fork). The daemon's descriptors include the pulse device, inheritable
+ * on purpose for the controllers. Async-signal-safe. */
+void stopsig_close_inherited(int ceiling);
+
 #endif

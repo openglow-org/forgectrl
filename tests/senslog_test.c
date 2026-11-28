@@ -80,7 +80,7 @@ static int failures;
     else { printf("  FAIL: %s\n", msg); failures++; } \
 } while (0)
 
-#define GOLDEN  "tests/senslog_records.txt"
+#define GOLDEN  TESTS_DIR "/senslog_records.txt"   /* the source tree's, wherever the test runs */
 #define DGRAM   1900        /* a line and fflog's header within its 2048-byte datagram */
 
 static const senslog_ctx_t ctx = { "fcce7554" };

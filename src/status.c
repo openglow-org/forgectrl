@@ -27,6 +27,9 @@
 #include "lens.h"
 #include "settings.h"
 #include "tray.h"
+#include "paths.h"
+#include "picsnap.h"
+#include "switchdev.h"
 #include "testhook.h"
 
 #include <dirent.h>
@@ -63,9 +66,7 @@ static void append(char *buf, size_t size, size_t *off, const char *fmt, ...)
         *off = size - 1;                /* truncated; keep off in range */
 }
 
-#define GF_SYSFS       "/sys/glowforge/"
 #define HOMED_ANCHOR   "/run/grblhal.homed"
-#define SWITCH_DEV     "/dev/input/event0"
 /* The Glowforge web-service version summary the cloud client (gfcloud /
  * gfhome) records on connect: the latest factory firmware the service
  * advertises and the version this ForgeFIRM release was tested against.
@@ -78,21 +79,7 @@ static void append(char *buf, size_t size, size_t *off, const char *fmt, ...)
 #define XY_MM_PER_FULL_STEP 0.15
 #define Z_MM_PER_FULL_STEP  (2.0 / LENS_STEPS_PER_MM)
 
-/* The sysfs root is fixed in production; the test hook GF_SYSFS_ROOT
- * moves it in a host-test run (testhook.h), letting a test point the
- * reader at a temp tree and exercise the fail-closed path with no
- * /sys/glowforge present. Must end with '/'. */
-static const char *gf_sysfs_root(void)
-{
-    static const char *root;
-    if (!root) {
-        const char *r = ff_test_hook("GF_SYSFS_ROOT");
-        root = r ? r : GF_SYSFS;
-    }
-    return root;
-}
-
-/* The same test hook for the switch device: GF_SWITCH_DEV lets a host
+/* A test hook for the switch device: GF_SWITCH_DEV lets a host
  * test point the reader at a path that is missing or is not an input
  * device, which is how the fail-closed contract of machine_lid_closed()
  * is proven without hardware; on a machine the device is the reader's
@@ -110,7 +97,7 @@ static const char *switch_dev(void)
 static int rd_attr(const char *attr, char *buf, size_t len)
 {
     char path[128];
-    snprintf(path, sizeof(path), "%s%s", gf_sysfs_root(), attr);
+    snprintf(path, sizeof(path), "%s%s", ff_sysfs_root(), attr);
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0)
         return -1;
@@ -130,6 +117,14 @@ static long rd_attr_long(const char *attr, long fallback)
     if (rd_attr(attr, buf, sizeof(buf)) || !buf[0])
         return fallback;
     return strtol(buf, NULL, 10);
+}
+
+/* A PIC attribute of one request's round (picsnap.h): the snapshot's when
+ * it serves the round, else the attribute read, -1 when that fails. */
+static long rd_pic(const picsnap_t *snap, const char *attr)
+{
+    long v;
+    return picsnap_get(snap, attr, &v) ? v : rd_attr_long(attr, -1);
 }
 
 /* Factory coolant-thermistor conversion (10k B3380 NTC behind a 10k
@@ -195,7 +190,7 @@ static int read_position(double *x, double *y, double *z, int *homed,
                          unsigned *axes, char *source, size_t source_len)
 {
     char pos_path[160];
-    snprintf(pos_path, sizeof(pos_path), "%scnc/position", gf_sysfs_root());
+    snprintf(pos_path, sizeof(pos_path), "%scnc/position", ff_sysfs_root());
     double hx = 0, hy = 0, hz = 0;
     FILE *f = fopen(HOMED_ANCHOR, "r");
     *homed = 0;
@@ -301,7 +296,7 @@ static int read_switch_word(unsigned long *bits)
             sw_fd = -1;
         }
         memset(buf, 0, sizeof(buf));
-        int fd = open(switch_dev(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        int fd = switch_dev_open(switch_dev());     /* the switches' name, or none (switchdev.h) */
         if (fd >= 0) {
             ok = ioctl(fd, EVIOCGSW(sizeof(buf)), buf) >= 0;
             if (ok)
@@ -692,8 +687,12 @@ int machine_status_json(char *buf, size_t len, const char *extra)
     int have_pos = read_position(&x, &y, &z, &homed, &homed_axes,
                                  home_source, sizeof(home_source)) == 0;
 
-    long t1 = rd_attr_long("pic/water_temp_1", -1);
-    long t2 = rd_attr_long("pic/water_temp_2", -1);
+    /* The PIC readings, one round a request: the request judges nothing,
+     * so each is a round of its own (picsnap.h). */
+    picsnap_t snap = { 0 };
+    picsnap_take(&snap, ff_sysfs_root());
+    long t1 = rd_pic(&snap, "pic/water_temp_1");
+    long t2 = rd_pic(&snap, "pic/water_temp_2");
     /* A count that is no temperature (coolant.h, judged on the count as
      * read) is shown as none: null. The air-assist ground shift lifts the
      * raw counts (more counts read colder); it comes off a reading, the
@@ -767,13 +766,13 @@ int machine_status_json(char *buf, size_t len, const char *extra)
     long faults = rd_attr_long("cnc/faults", -1);
     if (faults >= 0)
         append(buf, len, &off, "\"faults\":%ld,", faults);
-    long hv = rd_attr_long("pic/hv_current", -1);
+    long hv = rd_pic(&snap, "pic/hv_current");
     if (hv >= 0)
         append(buf, len, &off, "\"hv_current_raw\":%ld,", hv);
-    long ir1 = rd_attr_long("pic/lid_ir_1", -1);
-    long ir2 = rd_attr_long("pic/lid_ir_2", -1);
-    long ir3 = rd_attr_long("pic/lid_ir_3", -1);
-    long ir4 = rd_attr_long("pic/lid_ir_4", -1);
+    long ir1 = rd_pic(&snap, "pic/lid_ir_1");
+    long ir2 = rd_pic(&snap, "pic/lid_ir_2");
+    long ir3 = rd_pic(&snap, "pic/lid_ir_3");
+    long ir4 = rd_pic(&snap, "pic/lid_ir_4");
     if (ir1 >= 0 && ir2 >= 0 && ir3 >= 0 && ir4 >= 0)
         append(buf, len, &off,
             "\"lid_ir\":[%ld,%ld,%ld,%ld],", ir1, ir2, ir3, ir4);
@@ -792,7 +791,7 @@ int machine_status_json(char *buf, size_t len, const char *extra)
     /* Watched, not gated: the chassis in degrees, the supply as the raw
      * count its unverified conversion does not earn a unit for. */
     double chassis = chassis_degc();
-    long supply = supply_temp_raw();
+    long supply = rd_pic(&snap, "pic/pwr_temp");
     append_grbl(buf, len, &off);
     append(buf, len, &off, "\"temps\":{\"chassis_c\":");
     if (chassis > -100)

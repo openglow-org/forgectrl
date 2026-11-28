@@ -176,5 +176,9 @@ const char *cam_name(cam_id_t cam);
  * capture's teardown. */
 int cam_lamp_idle_level(void);
 void cam_lamp_apply_idle(void);
+/* The same without waiting: -1, and nothing written, while a camera
+ * request holds the camera control lock (the supervisor's thread, which
+ * the reap and the safing run on, never waits behind one). */
+int cam_lamp_try_apply_idle(void);
 
 #endif

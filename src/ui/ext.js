@@ -610,7 +610,9 @@ function extBridgeCall(id, call, args) {
     extStreamStop(own);
     if (sa.on === false) return Promise.resolve({ on: false });
     if (!extHolds(id, 'camera.' + cam)) return Promise.reject('this package does not hold that camera');
-    var q = new URLSearchParams({ cam: cam });
+    /* background=1: a package's stream is no operator's viewing, and the
+     * daemon refuses it, and ends it, while a job is armed. */
+    var q = new URLSearchParams({ cam: cam, background: '1' });
     if (sa.fps !== undefined) {
       if (typeof sa.fps !== 'number' || sa.fps % 1 !== 0 || sa.fps < 1 || sa.fps > 15)
         return Promise.reject('fps is a whole number from 1 to 15');

@@ -89,8 +89,13 @@ static const char *line(unsigned seq, const char *doc, const char *why)
     return out;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    setenv("FORGECTRL_HOST_TEST", "1", 1);
+    /* The test is the host its status file names: started as the host is,
+     * `forgeext run`. */
+    if (argc == 1)
+        execl("/proc/self/exe", argv[0], "run", (char *)NULL);
     char status_file[300], self[PATH_MAX], text[1024], host[300], args[300], why[300];
     if (!mkdtemp(dir))
         return 1;

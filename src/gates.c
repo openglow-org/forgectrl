@@ -180,6 +180,46 @@ int gate_tec_refused(double on_c, double off_c)
     return off_c >= on_c;
 }
 
+const char *gate_pairs_refused(const gate_pairs_t *v)
+{
+    if (v->temp_resume >= v->temp_max)
+        return "cool_temp_resume must be below cool_temp_max";
+    if (gate_critical_refused(v->temp_max, v->temp_critical))
+        return "cool_temp_critical_c must be above cool_temp_max";
+    /* A ceiling at its off end is no ceiling (every gate is off by value
+     * on its own): the floor below is held under a ceiling that gates.
+     * The low side: floor under start under ceiling, each relation held
+     * only between gates that are on (zero is a floor or a start gate
+     * off, its own off end). */
+    const gate_setting_t *ceil = gate_setting_find("cool_temp_max");
+    const gate_setting_t *flo = gate_setting_find("cool_temp_min");
+    const gate_setting_t *sta = gate_setting_find("cool_temp_start");
+    int ceiling_off = ceil && ceil->off_end > 0 && v->temp_max >= ceil->hi;
+    int floor_off = flo && v->temp_min <= flo->lo;
+    int start_off = sta && v->temp_start <= sta->lo;
+    if (!floor_off && !start_off && v->temp_min >= v->temp_start)
+        return "cool_temp_min must be below cool_temp_start";
+    if (!floor_off && !ceiling_off && v->temp_min >= v->temp_max)
+        return "cool_temp_min must be below cool_temp_max";
+    /* The start gate is deliberately not pinned under the ceiling: a
+     * bench drill drops the ceiling to the loop's own reading (the
+     * gate-off trip leg, the critical-tier drill), and a start gate
+     * above such a ceiling holds twice over - odd, and safe. The TEC's
+     * hysteresis pair is not pinned above the floor either - a bench
+     * drill raises the floor over the live reading - because the
+     * engine's runtime clamp already forces the TEC off within a degree
+     * of the floor. */
+    if (gate_tec_refused(v->tec_on, v->tec_off))
+        return "cool_tec_off_c must be below cool_tec_on_c";
+    /* The fire watch: within each quartile the alert must sit under the
+     * critical while both tiers are on (zero is a tier off). */
+    if (v->fire_q1_alert > 0 && v->fire_q1_critical > 0 && v->fire_q1_alert >= v->fire_q1_critical)
+        return "cool_fire_q1_alert must be below cool_fire_q1_critical";
+    if (v->fire_q2_alert > 0 && v->fire_q2_critical > 0 && v->fire_q2_alert >= v->fire_q2_critical)
+        return "cool_fire_q2_alert must be below cool_fire_q2_critical";
+    return NULL;
+}
+
 /* %g keeps 33 as 33 and 14.4 as 14.4 without trailing zeros. */
 static int put(char *buf, size_t len, size_t *off, const char *fmt, ...)
 {

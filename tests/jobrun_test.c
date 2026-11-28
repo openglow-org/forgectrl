@@ -52,7 +52,9 @@
  * that must light is witnessed every tick.
  *
  * The sender underneath (jobstream): a dark program streams to its end;
- * an error stops the run at the line that drew it; a lit program ends
+ * the witness reads the PIC sampler's snapshot while it is current and the
+ * attributes once it is 200 ms old; an error stops the run at the line
+ * that drew it; a lit program ends
  * after its dark stretch with the witnesses read; the generator's pacing
  * return, and the abort that ends it with the soft reset; the witness
  * rate against the ticks; an ok that answers another session's line is
@@ -92,12 +94,17 @@ static int fails;
 /* The link wraps write(): a write that carries fail_write_text fails as a
  * write to a connection the controller closed does, whoever makes it. */
 static const char *volatile fail_write_text;
+static volatile int fail_write_after_ms;   /* the failing write first waits this long */
 ssize_t __real_write(int fd, const void *buf, size_t n);
 ssize_t __wrap_write(int fd, const void *buf, size_t n)
 {
     const char *t = fail_write_text;
     if (t && n >= strlen(t) && memmem(buf, n, t, strlen(t))) {
         fail_write_text = NULL;
+        if (fail_write_after_ms) {
+            struct timespec ts = { 0, fail_write_after_ms * 1000000L };
+            nanosleep(&ts, NULL);
+        }
         errno = EPIPE;
         return -1;
     }
@@ -161,6 +168,7 @@ static struct {
     volatile int reset_alarm;   /* and ALARM:3 between the warning and the banner */
     volatile int accepts;       /* connections taken */
     volatile int reset_on;      /* the connection (by accepts) the last soft reset came on */
+    volatile int banner_delay_ms;   /* the welcome written this long after the accept */
 } mock;
 
 /* The controller's banner, as the driver's core writes it (report.c,
@@ -190,6 +198,8 @@ static void *mock_thread(void *arg)
             continue;
         }
         const char *banner = mock.grbl_banner ? BANNER_GRBL : BANNER_GRBLHAL;
+        if (mock.banner_delay_ms)
+            msleep(mock.banner_delay_ms);
         if (write(c, banner, strlen(banner)) < 0) { }
         if (mock.early_msg && write(c, mock.early_msg, strlen(mock.early_msg)) < 0) { }
         if (mock.stray_ok && write(c, "ok\r\n", 4) < 0) { }
@@ -312,6 +322,7 @@ static void mock_clear(void)
     mock.reset_after = mock.close_after = mock.ahead_bytes = mock.ahead_lines = 0;
     mock.alarm_after = mock.refuse = mock.grbl_banner = mock.reset_alarm = 0;
     mock.early_msg = mock.reset_msg = NULL;
+    mock.banner_delay_ms = 0;
 }
 
 static int wait_for(volatile int *flag, int want, int ms)
@@ -573,7 +584,7 @@ static void test_program_plays(void)
     mock.release = 1;
     CHECK(wait_state("done", 5000), "the job did not end: %s", status());
     CHECK(!lease_holder(who, sizeof(who)), "the lease is still \"%s\"", who);
-    msleep(200);
+    wait_for(&mock.lines, 4, 2000);
     CHECK(mock.lines == 4, "the controller saw %d lines", mock.lines);
     CHECK(!strcmp(mock.seen[0], "G21") && !strcmp(mock.seen[1], "G4 P77") &&
           !strcmp(mock.seen[2], "G1 X5 F600") && !strcmp(mock.seen[3], "M2"),
@@ -591,7 +602,7 @@ static void test_own_m2(void)
     STAGE("G21\nM5\nM2\n");
     CHECK(jobrun_program_start(staged, "ends", NULL, 0, 30, 0, err, sizeof(err)) == 0, "start: %s", err);
     CHECK(wait_state("done", 5000), "the job did not end: %s", status());
-    msleep(200);
+    wait_for(&mock.lines, 3, 2000);
     CHECK(mock.lines == 3 && !strcmp(mock.seen[2], "M2"), "%d lines, the last \"%s\"", mock.lines, mock.seen[2]);
 }
 
@@ -926,6 +937,22 @@ static void test_midrun_close(void)
           "after a refused write the soft reset came on connection %d, not on a new one (2), %d resets",
           mock.reset_on - conn, mock.resets);
     fail_write_text = NULL;
+
+    /* The run's first write refused before it has read the welcome, which
+     * came meanwhile: a welcomed connection, not a refusal, so the soft
+     * reset goes on a connection of its own. */
+    mock_clear();
+    conn = mock.accepts;
+    mock.banner_delay_ms = 50;          /* the first read finds nothing yet */
+    fail_write_after_ms = 200;          /* the welcome lands before the write fails */
+    fail_write_text = "G21";
+    STAGE("G21\nG1 X5 F600\n");
+    CHECK(jobrun_program_start(staged, "unread", NULL, 0, 30, 0, err, sizeof(err)) == 0, "start: %s", err);
+    CHECK(wait_state("failed", 3000), "the run did not fail on the refused first write: %s", status());
+    CHECK(wait_for(&mock.resets, 1, 2000) && mock.reset_on == conn + 2,
+          "a welcome unread at the refused write was taken for a refusal: %d resets", mock.resets);
+    fail_write_text = NULL;
+    fail_write_after_ms = 0;
 }
 
 /* The window the runner keeps: lines out and not acknowledged are held
@@ -1057,7 +1084,7 @@ static void test_abort(void)
     const char *st = status();
     CHECK(strstr(st, "\"state\":\"failed\"") && strstr(st, "aborted"), "record after the abort: %s", st);
     CHECK(!lease_holder(who, sizeof(who)), "the lease is still \"%s\"", who);
-    msleep(200);
+    wait_for(&mock.resets, 1, 2000);
     CHECK(mock.resets == 1, "%d soft resets", mock.resets);
     /* The three lines were in flight behind the held one; the runner's
      * M2 is a barrier and never went out. */
@@ -1258,7 +1285,7 @@ static void test_hooks(void)
     jobrun_stop("recorder");
     CHECK(done_calls == 1 && done_rc == -1, "done after the stop: %d calls, rc %d", done_calls, done_rc);
     CHECK(strstr(status(), "aborted"), "record: %s", status());
-    msleep(200);
+    wait_for(&mock.resets, 1, 2000);
     CHECK(mock.resets == 1, "%d soft resets", mock.resets);
 }
 
@@ -1270,7 +1297,7 @@ static void test_must_light(void)
     CHECK(jobrun_program_start(staged, "dark", NULL, 5, 30, 0, err, sizeof(err)) == 0, "start: %s", err);
     CHECK(wait_state("failed", 8000), "a dark run passed as lit: %s", status());
     CHECK(strstr(status(), "without a discharge"), "record: %s", status());
-    msleep(200);
+    wait_for(&mock.resets, 1, 2000);
     CHECK(mock.resets == 1, "%d soft resets", mock.resets);
 }
 
@@ -1319,7 +1346,7 @@ static void test_dark_program(void)
     jobstream_run_t run;
     char err[160] = "";
     int rc = jobstream_run(&cfg, &run, err, sizeof(err));
-    msleep(200);
+    wait_for(&mock.lines, 3, 2000);
     CHECK(rc == 0, "dark program failed: %s", err);
     CHECK(run.sent == 3 && run.acked == 3, "sent %d acked %d", run.sent, run.acked);
     CHECK(mock.lines == 3, "the mock saw %d lines", mock.lines);
@@ -1327,6 +1354,89 @@ static void test_dark_program(void)
     CHECK(mock.resets == 0, "a soft reset on a clean run");
     CHECK(samples_seen >= 1 && run.samples == samples_seen, "samples %d vs %d", samples_seen, run.samples);
     CHECK(!run.lit, "a dark run read as lit");
+}
+
+/* The witness's PIC readings: the sampler's snapshot while it is current,
+ * the attributes once it is older than 100 ms (picsnap.h). The snapshot
+ * reads the tube lit (250) and the lid IR at 500, the attributes dark (0)
+ * and at 100: the run's first sample shows which was judged. */
+static long first_hv, first_ir;
+static void first_sample(void *ctx, const jobstream_sample_t *s)
+{
+    (void)ctx;
+    if (first_hv < 0) {
+        first_hv = s->hv;
+        first_ir = s->ir[0];
+    }
+}
+
+static void snapshot_aged(double age_s)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    unsigned long long t = (unsigned long long)ts.tv_sec * 1000000000ULL + (unsigned long long)ts.tv_nsec -
+                           (unsigned long long)(age_s * 1e9);
+    unsigned char b[42] = { 0 };
+    for (int i = 0; i < 8; i++)
+        b[i] = (unsigned char)(t >> (8 * i));
+    b[8 + 2 * 15] = 250;                /* register 15, hv_current */
+    for (int r = 5; r <= 8; r++) {      /* registers 5 to 8, lid_ir_1 to 4: 500 */
+        b[8 + 2 * r] = 500 & 0xff;
+        b[9 + 2 * r] = 500 >> 8;
+    }
+    char path[256], tmp[264];
+    snprintf(path, sizeof(path), "%s/pic/snapshot", root);
+    snprintf(tmp, sizeof(tmp), "%s.new", path);
+    FILE *f = fopen(tmp, "wb");
+    if (f) {
+        fwrite(b, 1, sizeof(b), f);
+        fclose(f);
+        rename(tmp, path);              /* whole, as the kernel serves it */
+    }
+}
+
+/* The sampler's cadence: a current snapshot every 20 ms until the run's
+ * first sample, so the case does not hang on how soon that comes. */
+static volatile int snapshot_feed_stop;
+static void *snapshot_feed(void *arg)
+{
+    (void)arg;
+    while (!snapshot_feed_stop && first_hv < 0) {
+        snapshot_aged(0.0);
+        struct timespec ts = { 0, 20000000 };
+        nanosleep(&ts, NULL);
+    }
+    return NULL;
+}
+
+static void test_snapshot(void)
+{
+    char path[256], err[160] = "";
+    jobstream_run_t run;
+    snprintf(path, sizeof(path), "%s/pic/snapshot", root);
+    mock_clear();
+    jobstream_lines_t lines = { "G21\n", 0 };
+    jobstream_cfg_t cfg = { .gen = jobstream_lines_gen, .sample = first_sample, .ctx = &lines,
+                            .run_timeout_s = 10, .end_dark_s = 0.2 };
+    first_hv = first_ir = -1;
+    snapshot_aged(0.0);
+    snapshot_feed_stop = 0;
+    pthread_t feeder;
+    int fed = pthread_create(&feeder, NULL, snapshot_feed, NULL) == 0;
+    jobstream_run(&cfg, &run, err, sizeof(err));
+    snapshot_feed_stop = 1;
+    if (fed)
+        pthread_join(feeder, NULL);
+    CHECK(first_hv == 250 && first_ir == 500, "a current snapshot: the first sample read it (hv %ld, IR %ld)",
+          first_hv, first_ir);
+    mock_clear();
+    lines.off = 0;
+    first_hv = first_ir = -1;
+    snapshot_aged(0.200);
+    jobstream_run(&cfg, &run, err, sizeof(err));
+    CHECK(first_hv == 0 && first_ir == 100, "a snapshot 200 ms old: the attributes judged (hv %ld, IR %ld)",
+          first_hv, first_ir);
+    unlink(path);
 }
 
 static void test_error_stops(void)
@@ -1337,7 +1447,7 @@ static void test_error_stops(void)
     jobstream_run_t run;
     char err[160] = "";
     int rc = jobstream_run(&cfg, &run, err, sizeof(err));
-    msleep(200);
+    wait_for(&mock.resets, 1, 2000);
     CHECK(rc == -1, "the error did not stop the run");
     CHECK(!strchr(err, '\r'), "the controller's carriage return is in the reason: %s", err);
     CHECK(strstr(err, "error:9") && strstr(err, "line 2") && strstr(err, "BAD LINE"),
@@ -1431,7 +1541,7 @@ static void test_abort_and_pacing(void)
     char err[160] = "";
     abort_flag = 0;
     int rc = jobstream_run(&cfg, &run, err, sizeof(err));
-    msleep(200);
+    wait_for(&mock.resets, 1, 2000);
     CHECK(rc == -1 && !strcmp(err, "aborted"), "abort: rc %d %s", rc, err);
     CHECK(run.sent == 1, "sent %d", run.sent);
     CHECK(mock.resets == 1, "no soft reset on abort (%d)", mock.resets);
@@ -1571,7 +1681,8 @@ int main(void)
         snprintf(sub, sizeof(sub), "%s/%s", root, dirs[i]);
         mkdir(sub, 0755);
     }
-    setenv("GF_SYSFS_ROOT", root, 1);
+    snprintf(sub, sizeof(sub), "%s/", root);
+    setenv("GF_SYSFS_ROOT", sub, 1);    /* the root ends with '/' (paths.h) */
     snprintf(sub, sizeof(sub), "%s/run", root);
     setenv("GF_RUN_DIR", sub, 1);       /* the controller's state file: none until a case writes it */
     sysfs_write("pic/hv_current", 0);
@@ -1598,7 +1709,7 @@ int main(void)
         { "lines-gen-long", test_lines_gen_long },
         { "sync-under-a-wizard", test_sync_under_a_wizard }, { "hooks", test_hooks },
         { "must-light", test_must_light }, { "lit-full-rate", test_lit_full_rate },
-        { "dark-program", test_dark_program }, { "error-stops", test_error_stops },
+        { "dark-program", test_dark_program }, { "snapshot", test_snapshot }, { "error-stops", test_error_stops },
         { "lit-program", test_lit_program }, { "enddark-alarm", test_enddark_alarm },
         { "refused-connect", test_refused_connect }, { "abort-and-pacing", test_abort_and_pacing },
         { "witness-rate", test_witness_rate }, { "stray-ok", test_stray_ok },

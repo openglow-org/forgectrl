@@ -25,10 +25,20 @@
 
 #include "sha256.h"
 #include "stopsig.h"
+#include "testhook.h"
+
+extern char **environ;
+
+/* extpkg.h. */
+char *const *extpkg_child_env(void)
+{
+    static char *const clean_env[] = { "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C", NULL };
+    return ff_host_test() ? environ : clean_env;
+}
 
 static const char *bin(void)
 {
-    const char *v = getenv("FORGECTRL_FORGEEXT");       /* a test's stand-in */
+    const char *v = ff_test_hook("FORGECTRL_FORGEEXT"); /* a test's stand-in */
     return v && v[0] ? v : EXTPKG_BIN_DEFAULT;
 }
 
@@ -59,6 +69,8 @@ static int spawn(const char *prog, const char *const argv_in[], char **out, int 
 {
     const char *argv[32];
     int n = 0, pfd[2];
+    int ceiling = stopsig_fd_ceiling();     /* for the child's close, read before the fork */
+    char *const *env = extpkg_child_env();
     *out = NULL;
     argv[n++] = prog;
     for (int i = 0; argv_in[i] && n < 31; i++)
@@ -83,10 +95,8 @@ static int spawn(const char *prog, const char *const argv_in[], char **out, int 
             dup2(pfd[1], 2);
         /* Nothing of forgectrl's goes along: it holds the pulse device, and
          * that descriptor is inheritable on purpose, for the controllers. */
-        if (close_range(3, ~0U, 0) != 0)
-            for (int fd = 3; fd < 1024; fd++)
-                close(fd);
-        execv(argv[0], (char *const *)argv);
+        stopsig_close_inherited(ceiling);
+        execve(argv[0], (char *const *)argv, env);
         _exit(127);
     }
     close(pfd[1]);
@@ -209,17 +219,35 @@ static json_t *host_lists(void)
     return lists;
 }
 
+/* The pid the host's status file names is the host while it is the
+ * forgeext binary started as the host (`forgeext run`): a pid the kernel
+ * reused for another forgeext command (`list`, `call`) is not. */
 static int host_running(json_int_t pid)
 {
-    char link[64], exe[256];
+    char path[64], exe[256], cmd[512];
     if (pid <= 1)
         return 0;
-    snprintf(link, sizeof(link), "/proc/%lld/exe", (long long)pid);
-    ssize_t n = readlink(link, exe, sizeof(exe) - 1);
+    snprintf(path, sizeof(path), "/proc/%lld/exe", (long long)pid);
+    ssize_t n = readlink(path, exe, sizeof(exe) - 1);
     if (n <= 0)
         return 0;
     exe[n] = '\0';
-    return strcmp(exe, bin()) == 0;
+    if (strcmp(exe, bin()) != 0)
+        return 0;
+    snprintf(path, sizeof(path), "/proc/%lld/cmdline", (long long)pid);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return 0;
+    n = read(fd, cmd, sizeof(cmd) - 1);
+    close(fd);
+    if (n <= 0)
+        return 0;
+    cmd[n] = '\0';
+    /* The arguments, NUL-separated, past argv[0]: one of them is "run". */
+    for (ssize_t i = (ssize_t)strlen(cmd) + 1; i < n; i += (ssize_t)strlen(cmd + i) + 1)
+        if (!strcmp(cmd + i, "run"))
+            return 1;
+    return 0;
 }
 
 char *extpkg_status_json(int ext_enabled)
@@ -231,7 +259,7 @@ char *extpkg_status_json(int ext_enabled)
     json_object_set_new(top, "safe_mode", json_boolean(access(EXTPKG_SAFE_FILE, F_OK) == 0));
 
     /* The host's own word, when the host that wrote it is still there. */
-    const char *sf = getenv("FORGECTRL_EXT_STATUS");
+    const char *sf = ff_test_hook("FORGECTRL_EXT_STATUS");
     json_t *host = json_load_file(sf && sf[0] ? sf : EXTPKG_STATUS_FILE, 0, NULL);
     int running = json_is_object(host) && host_running(json_integer_value(json_object_get(host, "pid")));
     if (!running) {
@@ -350,7 +378,7 @@ int extpkg_action(const char *id, const char *action, int *status, char *why, si
 
 const char *extpkg_stage_path(void)
 {
-    const char *v = getenv("FORGECTRL_EXT_STAGE");      /* a test's staging file */
+    const char *v = ff_test_hook("FORGECTRL_EXT_STAGE"); /* a test's staging file */
     return v && v[0] ? v : EXTPKG_STAGE_DEFAULT;
 }
 
@@ -833,7 +861,7 @@ int extpkg_key_remove(const char *name, int *status, char *why, size_t wlen)
 
 void extpkg_mcode_table(char *out, size_t len)
 {
-    const char *sf = getenv("FORGECTRL_EXT_STATUS");
+    const char *sf = ff_test_hook("FORGECTRL_EXT_STATUS");
     json_t *host = json_load_file(sf && sf[0] ? sf : EXTPKG_STATUS_FILE, 0, NULL), *e;
     int bits[32] = { 0 }, any = 0;
     size_t i;
@@ -891,7 +919,7 @@ char *extpkg_mcode_json(int code, const char *words, char *why, size_t wlen)
 json_t *extpkg_wizard_list(void)
 {
     json_t *out = json_array();
-    const char *sf = getenv("FORGECTRL_EXT_STATUS");
+    const char *sf = ff_test_hook("FORGECTRL_EXT_STATUS");
     json_t *host = json_load_file(sf && sf[0] ? sf : EXTPKG_STATUS_FILE, 0, NULL), *svc, *p;
     if (!json_is_object(host) || !host_running(json_integer_value(json_object_get(host, "pid")))) {
         json_decref(host);
@@ -956,13 +984,13 @@ char *extpkg_wizard_json(const char *id, const char *verb, const char *body, cha
 
 static const char *curl_bin(void)
 {
-    const char *v = getenv("FORGECTRL_CURL");           /* a test's stand-in */
+    const char *v = ff_test_hook("FORGECTRL_CURL");     /* a test's stand-in */
     return v && v[0] ? v : EXTPKG_CURL_DEFAULT;
 }
 
 static const char *index_url(void)
 {
-    const char *v = getenv("FORGECTRL_EXT_INDEX_URL");  /* a test's */
+    const char *v = ff_test_hook("FORGECTRL_EXT_INDEX_URL"); /* a test's */
     return v && v[0] ? v : EXTPKG_INDEX_URL;
 }
 

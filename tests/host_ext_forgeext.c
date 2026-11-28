@@ -5,10 +5,10 @@
  * SPDX-License-Identifier: MIT
  *
  * host_ext.sh compiles this with RAN_FILE and KEY_DIR defined and points
- * FORGECTRL_FORGEEXT at the binary. Run as "hold" alone, it is the host
+ * FORGECTRL_FORGEEXT at the binary. Run as "run" alone, it is the host
  * that is alive: it writes FORGECTRL_EXT_STATUS with its own pid and one
  * running service, and sleeps until it is killed, so the daemon's check of
- * /proc/<pid>/exe against FORGECTRL_FORGEEXT finds this binary. Run as any
+ * /proc/<pid>/exe against FORGECTRL_FORGEEXT, and its command line, find this binary as the host. Run as any
  * other command, it appends its arguments to RAN_FILE as one line, answers
  * on standard output as the host's command line does for one package,
  * org.example.hostext (inspected as official when its bytes say so, its
@@ -102,7 +102,7 @@ int main(int argc, char **argv)
 {
     if (argc < 2)
         return 2;
-    if (!strcmp(argv[1], "hold") && argc == 2)    /* the host's own hold <id> <how> names a package */
+    if (!strcmp(argv[1], "run") && argc == 2)     /* the host, as the image starts it */
         return hold();
     int fd = open(RAN_FILE, O_WRONLY | O_CREAT | O_APPEND, 0644);
     if (fd >= 0) {

@@ -15,6 +15,7 @@
  */
 #define _GNU_SOURCE
 #include "button.h"
+#include "switchdev.h"
 #include "testhook.h"
 
 #include <fcntl.h>
@@ -47,14 +48,15 @@ static int th_live;
 static const char *switch_dev(void)
 {
     const char *d = ff_test_hook("GF_SWITCH_DEV");
-    return d ? d : "/dev/input/event0";
+    return d ? d : SWITCH_DEV;
 }
 
-/* -1 unreadable, else 0/1. */
+/* -1 unreadable (a device that does not report the switches' name too,
+ * switchdev.h), else 0/1. */
 static int read_button(void)
 {
     uint8_t sw[2] = { 0 };
-    int fd = open(switch_dev(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    int fd = switch_dev_open(switch_dev());
     if (fd < 0)
         return -1;
     int ok = ioctl(fd, EVIOCGSW(sizeof(sw)), sw) >= 0;

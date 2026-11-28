@@ -39,6 +39,8 @@ jobs:
         run: python3 -B tools/check_ui_js.py --embed build/ui
       - name: "wizard_walk (the first-run page as bundled, walked in headless Chrome against the dev server's mock: the documents, the press, the account, preferences, machine, cloud, the intake fans check with its prompt options shown and answered as text, the choice onto the panel, a plain-text login answer read as sign-in failed, a diagnostic start the cooling engine refuses sent once more a second later, and not after a later press or the operator's Abort, which clears the press's starting text, a start refused for another reason shown at once and not sent again, the reset dialog open on a button not pressed for it and on a job that arms while it is open, a package uploaded through the panel installed by the digest the page was shown, the extension list's poll paused in a hidden tab and backing off after a failed answer, no dialog under an armed job, the fuse view's plain-text refusal, an unsigned install through the hold dialog, the attention and notices banners, the flow watch's settings and rows, and a taken reset that reopens the page once the machine is back)"
         run: python3 -B tests/wizard_walk.py build/ui
+      - name: "frame_isolation (a hostile package page in the panel's own frame, in headless Chrome against the dev server's mock: nothing reaches the internet or the machine, nothing of the panel is read, the bridge refuses what the package may not use by name, the frame policy and frame-src 'none')"
+        run: python3 -B tools/frame_isolation.py --headless --timeout 120
       - name: "status_test (the lid and idle reads fail closed; the sys, grbl and lens blocks of /status)"
         run: ./build/status_test
       - name: Dose-curve fitter test
@@ -121,6 +123,8 @@ jobs:
         run: ./build/camlamp_test
       - name: Gate settings table
         run: ./build/cool_gate_test
+      - name: "picsnap_test (the PIC sampler's snapshot: served only while current and not taken before, else the attributes)"
+        run: ./build/picsnap_test
       - name: "cool_engine_test (the cooling engine: the air-assist offset, the tiers, extension holds, the verified fan writes, the intakes fitted, the gates past the loop and off, the phases' duties, the TEC)"
         run: ./build/cool_engine_test
       - name: "holds_test (an extension package's holds as the engine reads them: what stands, what is dropped, what reaches the verdict)"

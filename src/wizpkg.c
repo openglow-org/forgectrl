@@ -281,7 +281,14 @@ void wizpkg_run(void)
 
 static pthread_mutex_t cache_mu = PTHREAD_MUTEX_INITIALIZER;
 static json_t *cache;
-static time_t cache_at;
+static double cache_at;                 /* CLOCK_MONOTONIC: a clock step never freezes the list */
+
+static double mono_s(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + ts.tv_nsec / 1e9;
+}
 
 static json_t *build(void)
 {
@@ -312,10 +319,10 @@ static json_t *build(void)
 json_t *wizpkg_catalog_json(void)
 {
     pthread_mutex_lock(&cache_mu);
-    if (!cache || time(NULL) - cache_at >= WIZPKG_CACHE_S) {
+    if (!cache || mono_s() - cache_at >= WIZPKG_CACHE_S) {
         json_decref(cache);
         cache = build();
-        cache_at = time(NULL);
+        cache_at = mono_s();
     }
     json_t *out = json_deep_copy(cache);
     pthread_mutex_unlock(&cache_mu);

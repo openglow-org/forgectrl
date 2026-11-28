@@ -162,6 +162,32 @@ int main(void)
     CHECK(gate_tec_refused(18.0, 19.0) && gate_tec_refused(18.0, 18.0),
           "a TEC off threshold at or over its on threshold is refused");
     CHECK(!gate_tec_refused(20.0, 18.0), "off under on stands");
+    {
+        /* The seven pairs on one set: each broken alone is named by its
+         * first key. The floor under the ceiling is broken with the start
+         * gate off (0), so the floor-under-start pair is not met first. */
+        const gate_pairs_t ok = { 33, 30, 38, 10, 15, 20, 18, 275, 688, 374, 1022 };
+        gate_pairs_t p[7];
+        for (int i = 0; i < 7; i++)
+            p[i] = ok;
+        p[0].temp_resume = 33;
+        p[1].temp_critical = 33;
+        p[2].temp_min = 15;
+        p[3].temp_min = 33, p[3].temp_start = 0;
+        p[4].tec_off = 20;
+        p[5].fire_q1_alert = 688;
+        p[6].fire_q2_alert = 1022;
+        static const char *const first[7] = { "cool_temp_resume", "cool_temp_critical_c", "cool_temp_min must be below cool_temp_start",
+                                              "cool_temp_min must be below cool_temp_max", "cool_tec_off_c",
+                                              "cool_fire_q1_alert", "cool_fire_q2_alert" };
+        int named = 0;
+        for (int i = 0; i < 7; i++) {
+            const char *why = gate_pairs_refused(&p[i]);
+            named += why && !strncmp(why, first[i], strlen(first[i]));
+        }
+        CHECK(!gate_pairs_refused(&ok) && named == 7,
+              "the seven checks between keys: a set that holds them passes, and each pair broken alone is refused by name");
+    }
 
     printf("state\n");
     CHECK(gate_state(tmax, 33.0) == Gate_Ok, "ceiling at default: ok");

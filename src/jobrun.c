@@ -17,6 +17,7 @@
 #include "jobrun.h"
 #include "fflog.h"
 #include "lease.h"
+#include "paths.h"
 #include "testhook.h"
 
 #include <ctype.h>
@@ -724,11 +725,10 @@ static int program_gen(void *ctx, char *buf, size_t len)
  * its limit and says so. */
 static void kernel_idle_wait(double limit_s)
 {
-    const char *r = ff_test_hook("GF_SYSFS_ROOT");
     char path[192], text[24];
     struct timespec tick = { 0, 20 * 1000000L };
     int unreadable = 0;
-    snprintf(path, sizeof(path), "%s/cnc/state", r ? r : "/sys/glowforge");
+    snprintf(path, sizeof(path), "%scnc/state", ff_sysfs_root());
     for (double t0 = mono_s(); mono_s() - t0 < limit_s; nanosleep(&tick, NULL)) {
         FILE *f = fopen(path, "r");
         int got = f && fgets(text, sizeof(text), f);

@@ -16,6 +16,8 @@
 #include "settings.h"
 #include "setup.h"
 #include "status.h"
+#include "paths.h"
+#include "picsnap.h"
 #include "testhook.h"
 
 #include <errno.h>
@@ -35,16 +37,6 @@
 #define INV_CHECK_S     60.0        /* how often the inventory and settings are compared */
 #define INV_DAILY_S     86400.0
 #define DATA_DIR        "/data"
-
-#ifndef GF_SYSFS
-#define GF_SYSFS "/sys/glowforge/"
-#endif
-
-static const char *sysfs_root(void)
-{
-    const char *r = ff_test_hook("GF_SYSFS_ROOT");
-    return r ? r : GF_SYSFS;
-}
 
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_t th;
@@ -90,7 +82,7 @@ static void emit(const char *line, int n)
 static int rd_str(const char *attr, char *buf, size_t len)
 {
     char path[160];
-    snprintf(path, sizeof(path), "%s%s", sysfs_root(), attr);
+    snprintf(path, sizeof(path), "%s%s", ff_sysfs_root(), attr);
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0)
         return -1;
@@ -179,10 +171,21 @@ static long meminfo_kb(const char *key)
     return v;
 }
 
+/* The logger's PIC rounds, one a sample (picsnap.h): the snapshot's
+ * reading when it serves the round, else the attribute read. */
+static picsnap_t pic_snap;
+
+static long rd_pic(const char *attr)
+{
+    long v;
+    return picsnap_get(&pic_snap, attr, &v) ? v : rd_long(attr);
+}
+
 static void sample(senslog_sample_t *s, cpu_ctr_t *cpu)
 {
     senslog_sample_clear(s);
     s->mono = mono_s();
+    picsnap_take(&pic_snap, ff_sysfs_root());
 
     cool_view_t v;
     cool_view(&v);
@@ -201,8 +204,8 @@ static void sample(senslog_sample_t *s, cpu_ctr_t *cpu)
     if (machine_switch_read(&bits) == 0)
         s->sw = (long)bits;
 
-    s->down_raw = rd_long("pic/water_temp_1");
-    s->up_raw = rd_long("pic/water_temp_2");
+    s->down_raw = rd_pic("pic/water_temp_1");
+    s->up_raw = rd_pic("pic/water_temp_2");
     if (s->down_raw >= 0)
         s->down_c = cool_coolant_c(s->down_raw);
     if (s->up_raw >= 0)
@@ -210,8 +213,8 @@ static void sample(senslog_sample_t *s, cpu_ctr_t *cpu)
     double ch_c = chassis_degc(), soc = soc_degc();
     s->chassis_c = ch_c > -100 ? ch_c : NAN;
     s->soc_c = soc > -100 ? soc : NAN;
-    s->psu_raw = rd_long("pic/pwr_temp");
-    s->tec_raw = rd_long("pic/tec_temp");
+    s->psu_raw = rd_pic("pic/pwr_temp");
+    s->tec_raw = rd_pic("pic/tec_temp");
     s->throttle = soc_throttle_state();
 
     s->exhaust_pwm = rd_long("thermal/exhaust_pwm");
@@ -237,8 +240,8 @@ static void sample(senslog_sample_t *s, cpu_ctr_t *cpu)
     s->heater_pwm = rd_long("thermal/heater_pwm");
     s->tec_on = rd_long("thermal/tec_on");
 
-    s->hv = rd_long("pic/hv_current");
-    s->hv_v = rd_long("pic/hv_voltage");
+    s->hv = rd_pic("pic/hv_current");
+    s->hv_v = rd_pic("pic/hv_voltage");
     s->lon = rd_long("cnc/laser_on_sampled");
     s->pgood = rd_long("cnc/laser_pgood_sampled");
     s->beam = rd_long("head/beam_detect_analog");
@@ -249,7 +252,7 @@ static void sample(senslog_sample_t *s, cpu_ctr_t *cpu)
     for (int i = 0; i < 4; i++) {
         char attr[24];
         snprintf(attr, sizeof(attr), "pic/lid_ir_%d", i + 1);
-        s->ir[i] = rd_long(attr);
+        s->ir[i] = rd_pic(attr);
     }
     s->hall = rd_long("head/hall_sensor");
 

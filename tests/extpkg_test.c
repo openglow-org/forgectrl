@@ -29,20 +29,39 @@
  * with no version this firmware runs refused before anything is fetched.
  * The install: the inspect document names the staged file's SHA-256 and a
  * file staged over it since is refused; two installs at once each carry
- * their own grants.
+ * their own grants. Where close_range is refused, the host's child closes
+ * every descriptor up to the raised limit: one held at 2000 does not
+ * reach it.
  */
 #include "../src/btnres.h"
 #include "../src/extpkg.h"
 #include "../src/sha256.h"
 #include "../src/wizpkg.h"
 
+#include <errno.h>
+#include <fcntl.h>
 #include <jansson.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
+
+/* close_range as spawn's child calls it: refused (ENOSYS, as a kernel
+ * before 5.9 or a seccomp filter answers) while refuse_close_range is
+ * set, so the child takes its own close to the limit. */
+static int refuse_close_range;
+int close_range(unsigned int first, unsigned int last, int flags)
+{
+    if (refuse_close_range) {
+        errno = ENOSYS;
+        return -1;
+    }
+    return (int)syscall(SYS_close_range, first, last, flags);
+}
 
 static int fails;
 #define CHECK(cond, ...) do { if (!(cond)) { fails++; printf("FAIL: " __VA_ARGS__); printf("\n"); } } while (0)
@@ -127,6 +146,20 @@ int main(void)
 {
     int status;
     char why[300];
+    /* On a machine a child of the package routes gets an environment of
+     * its own, never the daemon's. */
+    unsetenv("FORGECTRL_HOST_TEST");
+    setenv("FORGECTRL_FORGEEXT", "/tmp/not-the-host", 1);
+    {
+        char *const *env = extpkg_child_env();
+        int path = 0, leaked = 0;
+        for (int i = 0; env[i]; i++) {
+            path += !strncmp(env[i], "PATH=", 5);
+            leaked += !strncmp(env[i], "FORGECTRL_", 10);
+        }
+        CHECK(path == 1 && !leaked, "on a machine the child's environment is its own: PATH, no FORGECTRL_ variable");
+    }
+    setenv("FORGECTRL_HOST_TEST", "1", 1);
     if (!mkdtemp(dir)) {
         printf("FAIL mkdtemp\n");
         return 1;
@@ -158,6 +191,51 @@ int main(void)
         host_says("echo '{\"ok\": true}'");
         int rc = extpkg_action("org.example.notify", acts[i].action, &status, why, sizeof(why));
         CHECK(rc == 0 && status == 200 && !strcmp(ran(), acts[i].ran), "%s: rc %d, status %d, ran [%s]", acts[i].action, rc, status, ran());
+    }
+
+    /* Where close_range is refused, the child closes every descriptor up to
+     * the limit the daemon raised (4096): one held at 2000, past the 1024
+     * a default limit gives, does not reach the host. The close is
+     * stopsig_close_inherited, which sshd's init child (main.c) runs too. */
+    {
+        struct rlimit rl, was;
+        getrlimit(RLIMIT_NOFILE, &was);
+        rl = was;
+        rl.rlim_cur = rl.rlim_max < 4096 ? rl.rlim_max : 4096;
+        int raised = setrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur > 2000;
+        int nul = open("/dev/null", O_RDONLY);
+        int held = raised && nul >= 0 ? dup2(nul, 2000) : -1;    /* dup2 leaves it inheritable */
+        if (nul >= 0)
+            close(nul);
+        char fds[320], body[700], text[4096] = "";
+        snprintf(fds, sizeof(fds), "%s/fds", dir);
+        snprintf(body, sizeof(body), "ls /proc/$$/fd > %s\necho '{\"ok\": true}'", fds);
+        host_says(body);
+        refuse_close_range = 1;
+        int rc = extpkg_action("org.example.notify", "enable", &status, why, sizeof(why));
+        refuse_close_range = 0;
+        FILE *f = fopen(fds, "r");
+        size_t n = f ? fread(text, 1, sizeof(text) - 1, f) : 0;
+        if (f)
+            fclose(f);
+        text[n] = '\0';
+        int leaked = !strncmp(text, "2000\n", 5) || strstr(text, "\n2000\n") != NULL;
+        CHECK(held == 2000 && rc == 0 && n > 0 && !leaked,
+              "close_range refused: descriptor 2000 reached the host (held %d, rc %d, the host's descriptors [%s])",
+              held, rc, text);
+        if (held >= 0)
+            close(held);
+        setrlimit(RLIMIT_NOFILE, &was);
+    }
+
+    /* Off a host test, FORGECTRL_FORGEEXT moves nothing: the stand-in it
+     * names is not run (the machine's binary is, which a host lacks). */
+    host_says("echo '{\"ok\": true}'");
+    unsetenv("FORGECTRL_HOST_TEST");
+    {
+        int rc = extpkg_action("org.example.notify", "enable", &status, why, sizeof(why));
+        setenv("FORGECTRL_HOST_TEST", "1", 1);
+        CHECK(rc != 0 && !ran()[0], "off a host test the stand-in ran: rc %d, ran [%s]", rc, ran());
     }
 
     /* What has no such form never runs the host. */

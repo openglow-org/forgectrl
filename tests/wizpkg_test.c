@@ -45,11 +45,14 @@
  * holder's next dialog replacing its own; a package's ask ended and
  * refused while it stands.
  */
+#define _GNU_SOURCE
 #include "../src/btnres.h"
 #include "../src/extpkg.h"
 #include "../src/wizpkg.h"
 #include "../src/wizrun.h"
 
+#include <dlfcn.h>
+#include <time.h>
 #include <limits.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -57,9 +60,37 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static int fails;
+
+/* The clocks as the list's cache reads them: the wall clock wall_back
+ * seconds behind, the monotonic clock mono_ahead seconds ahead. */
+static time_t wall_back;
+static long mono_ahead;
+time_t time(time_t *t)
+{
+    static time_t (*real)(time_t *);
+    if (!real)
+        real = (time_t (*)(time_t *))dlsym(RTLD_NEXT, "time");
+    time_t now = real(NULL) - wall_back;
+    if (t)
+        *t = now;
+    return now;
+}
+int clock_gettime(clockid_t clk, struct timespec *ts)
+{
+    static int (*real)(clockid_t, struct timespec *);
+    if (!real)
+        real = (int (*)(clockid_t, struct timespec *))dlsym(RTLD_NEXT, "clock_gettime");
+    int rc = real(clk, ts);
+    if (rc == 0 && clk == CLOCK_MONOTONIC)
+        ts->tv_sec += mono_ahead;
+    if (rc == 0 && clk == CLOCK_REALTIME)
+        ts->tv_sec -= wall_back;
+    return rc;
+}
 #define CHECK(cond, ...) do { if (!(cond)) { fails++; printf("FAIL: " __VA_ARGS__); printf("\n"); } } while (0)
 
 static char dir[] = "/tmp/wizpkg-test-XXXXXX";
@@ -989,8 +1020,17 @@ static void consent_cases(void)
 
 int main(int argc, char **argv)
 {
+    setenv("FORGECTRL_HOST_TEST", "1", 1);
     if (argc > 1 && (!strcmp(argv[1], "list") || !strcmp(argv[1], "wizard")))
         return stand_in(argc, argv);
+    if (argc > 1 && !strcmp(argv[1], "idle")) {
+        sleep(30);                      /* the binary, not started as the host */
+        return 0;
+    }
+    /* The test itself is the host its status files name: started as the
+     * host is, `forgeext run`. */
+    if (argc == 1)
+        execl("/proc/self/exe", argv[0], "run", (char *)NULL);
     if (!mkdtemp(dir))
         return 1;
     btnres_clock = fake_clock;
@@ -1203,10 +1243,36 @@ int main(int argc, char **argv)
           "the list: %s", ct ? ct : "none");
     free(ct);
     json_decref(cat);
+    /* The list's age is monotonic: the wall clock stepped an hour back
+     * (the preferences step sets it) freezes nothing, and 11 s on the
+     * monotonic clock ask the package again. */
+    answers("state", "{\"ok\": true, \"status\": 200, \"body\": {\"title\": \"The exhaust check, again\", \"done\": true}}");
+    wall_back = 3600;
+    mono_ahead = 11;
+    cat = wizpkg_catalog_json();
+    ct = json_dumps(cat, JSON_COMPACT | JSON_SORT_KEYS);
+    CHECK(ct && strstr(ct, "The exhaust check, again"), "a wall clock stepped back keeps no stale list: %s",
+          ct ? ct : "none");
+    free(ct);
+    json_decref(cat);
+    wall_back = 0;
     CHECK(wizpkg_known("pkg:org.example.check") && !wizpkg_known("pkg:org.example.plain") && !wizpkg_known("pkg:org.example.off")
           && !wizpkg_known("org.example.check") && !wizpkg_known("pkg:../etc"), "which ids are a package's check");
     write_file(path, "{\"pid\": 1, \"services\": [{\"id\": \"org.example.check\", \"state\": \"running\"}]}");
     CHECK(!wizpkg_known("pkg:org.example.check"), "a host that is not alive lists no check");
+    /* The pid reused by the same binary started as another command: no host. */
+    pid_t other = fork();
+    if (other == 0) {
+        execl(self, self, "idle", (char *)NULL);
+        _exit(127);
+    }
+    usleep(100000);
+    snprintf(text, sizeof(text), "{\"pid\": %d, \"services\": [{\"id\": \"org.example.check\", \"state\": \"running\"}]}",
+             (int)other);
+    write_file(path, text);
+    CHECK(!wizpkg_known("pkg:org.example.check"), "the forgeext binary not started as the host lists no check");
+    kill(other, SIGKILL);
+    waitpid(other, NULL, 0);
 
     char cmd[340];
     snprintf(cmd, sizeof(cmd), "rm -rf %s", dir);

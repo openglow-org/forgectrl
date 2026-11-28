@@ -106,6 +106,9 @@ int wiz_grbl_up(void *ctx);
 int wiz_grbl_connect(void);
 int wiz_grbl_send(int fd, const char *line);
 int wiz_grbl_expect(int fd, const char *until, char *out, size_t olen, int timeout_s);
+/* The same, which an aborted session does not end: its timeout alone
+ * bounds it (the cleanup an abort calls for). */
+int wiz_grbl_expect_unaborted(int fd, const char *until, char *out, size_t olen, int timeout_s);
 int wiz_grbl_wait_idle(int fd, int timeout_s);
 /* The lens hall reference: `passes` passes that must agree; the lens
  * ends at the top. 0, -1 could not run, -2 never reached the hall, -3

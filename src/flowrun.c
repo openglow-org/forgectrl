@@ -24,10 +24,6 @@
 #include <time.h>
 #include <unistd.h>
 
-#ifndef GF_SYSFS
-#define GF_SYSFS "/sys/glowforge/"
-#endif
-
 #define POLL_US         50000       /* 20 steps a second: the hold steps at 2 Hz */
 #define MEANS_EVERY_S   0.25
 #define MEANS_FRESH_S   1.5
@@ -47,12 +43,6 @@ static double yield_at = -1e9;
 static double written;              /* what this file last wrote, percent */
 static double written_at = -1e9;    /* when */
 static char status_buf[512] = "{\"watch\":\"wait\"}";
-
-static const char *sysfs_root(void)
-{
-    const char *r = ff_test_hook("GF_SYSFS_ROOT");
-    return r ? r : GF_SYSFS;
-}
 
 static double mono_s(void)
 {
@@ -79,7 +69,7 @@ static double corrected_c(double counts, double offset_counts, double temp_offse
 static int means(double *down_c, double *up_c, double offset_counts, double temp_offset_c)
 {
     char path[160], buf[1024];
-    snprintf(path, sizeof(path), "%spic/means", sysfs_root());
+    snprintf(path, sizeof(path), "%spic/means", ff_sysfs_root());
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0)
         return 0;
@@ -163,7 +153,7 @@ static void heater_write(double pct)
     char path[160], val[24];
     if (pct < 0.0)
         pct = 0.0;
-    snprintf(path, sizeof(path), "%sthermal/heater_pwm", sysfs_root());
+    snprintf(path, sizeof(path), "%sthermal/heater_pwm", ff_sysfs_root());
     snprintf(val, sizeof(val), "%ld", lround(pct * 65535.0 / 100.0));
     int fd = open(path, O_WRONLY | O_CLOEXEC);
     if (fd < 0 || write(fd, val, strlen(val)) < 0)

@@ -106,8 +106,8 @@
  *   state). Emission sensed with no armed window in the recent past
  *   stops motion and locks the latch; laser power-good degradation
  *   during an armed window is warned. The four lid IR channels are
- *   polled every tick: their run-start baseline and session peaks are
- *   logged every job (the setup dataset), and through the run,
+ *   polled every tick: what they read over a job is the sensors
+ *   logger's job record (senslog.h), and through the run,
  *   smoke and thermal phases the four readings sorted ascending (the
  *   quartiles, the factory's statistic) are judged against two tiers
  *   per quartile, the factory's own shape and defaults. A first or
@@ -160,6 +160,7 @@
 #include "holds.h"
 #include "led.h"
 #include "paths.h"
+#include "picsnap.h"
 #include "senslog.h"
 #include "settings.h"
 #include "status.h"
@@ -181,17 +182,6 @@
 #include <time.h>
 #include <unistd.h>
 
-#ifndef GF_SYSFS                /* the host test points these at a fake tree */
-#define GF_SYSFS     "/sys/glowforge/"
-#endif
-/* The test hook GF_SYSFS_ROOT moves the tree in a host-test run
- * (testhook.h), as status.c reads it (it ends with '/'); else GF_SYSFS
- * stands. */
-static const char *sysfs_root(void)
-{
-    const char *r = ff_test_hook("GF_SYSFS_ROOT");
-    return r ? r : GF_SYSFS;
-}
 /* The verdict's directory: the run directory (paths.h), which a host-test
  * run moves with GF_RUN_DIR as it moves every runtime file; a unit test's
  * build names its own. */
@@ -272,7 +262,9 @@ static void verdict_path(char *buf, size_t len, const char *name)
 #define COOLANT_READING_MAX_C 70.0f
 /* The lid IR fire watch with a channel unreadable (a read that fails, or
  * a count past the converter's 1023): this many judged ticks in a row is
- * the SENSOR verdict, released once all four read again. */
+ * the SENSOR verdict, released once all four read again. In a row: a
+ * channel unreadable on every other tick never trips, since the channels
+ * that read judge the lid. */
 #define IR_BLIND_TICKS         2
 /* cnc/state unreadable counts as running (the ring may be playing) for
  * this long, then as not running, said once: a module that has gone plays
@@ -304,10 +296,10 @@ static void verdict_path(char *buf, size_t len, const char *name)
  * for. Bounded so no setting can move the ceiling far. */
 #define AA_OFFSET_START      256    /* the fan does not turn below this duty */
 #define AA_OFFSET_FULL       1023   /* the duty the setting is measured at */
-#define AA_OFFSET_MAX_COUNTS 60.0f
+#define AA_OFFSET_MAX_COUNTS ((float)COOL_AA_OFFSET_MAX_COUNTS)
 
-/* Lid IR fire watch: ADC counts of rise above the run-start baseline
- * that read as a fire signal, sustained for FIRE_IR_TICKS consecutive
+/* Lid IR fire watch: the absolute ADC counts of the sorted channels (the
+ * quartiles) that read as a fire signal, sustained for FIRE_IR_TICKS consecutive
  * ticks. The shipped defaults arm both tiers (the factory's own
  * quartile thresholds); a tier set to 0 is off and only logs.
  * GFCOOL_FIRE_* override. */
@@ -353,6 +345,28 @@ static unsigned long long rep_window = 0;
 /* Published snapshot for cool_status_json. */
 static char pub_verdict[COOL_VERDICT_MAX] = "OK";
 static char pub_reason[COOL_REASON_MAX];
+/* The latest warning's notice (warn_notice): its words as the notice holds
+ * them, and the notice's number, which moves only with a notice the panel
+ * shows as new. The verdict document carries both, so the GRBL controller
+ * relays each warning to the sender once. 0 = none yet. Each warning is on
+ * the file for one publish at least: one raised while the document still
+ * waits to carry another waits in warn_q for the publish after, in order
+ * (warning_published). A warning in force stays on the file; once its
+ * condition clears (warning_end) its words come off at the publish after
+ * it was first on the file, and its number stays, so nothing is relayed
+ * for it again and a controller that starts later relays only a warning
+ * still in force. */
+static char pub_warning[COOL_REASON_MAX];
+static unsigned pub_warning_seq;
+static int pub_warning_new;         /* the document has not carried it yet */
+static int pub_warning_ended;       /* its condition has cleared */
+typedef struct {
+    char text[COOL_REASON_MAX];
+    unsigned seq;
+    int ended;
+} warn_wait_t;
+static warn_wait_t warn_q[COOL_NOTICES_N];
+static int warn_qn;
 static int pub_fire_ok, pub_hold;
 static int pub_armed_ack;           /* the acknowledgment as published */
 static int pub_ack_wait, pub_reserved;  /* the document's ack_wait and button_reserved, as published */
@@ -447,6 +461,7 @@ static int pub_cooling_forced = 0;  /* over_temp_gate || forced_cool, as the tic
 static int pub_session = 0;         /* a run session open, published at its edge before the engine opens it (under mu) */
 static int flood_on = 0;            /* effective run window */
 static int silent_warned = 0;
+static int cooldown_warned = 0;     /* a cooldown timed out over the resume gate, not read under it since */
 static int silent_safed = 0;        /* hang dead-man fired this episode */
 
 void (*cool_fail_tier_stop)(const char *why) = NULL;
@@ -557,7 +572,6 @@ static double fan_grace_until = 0.0;
 static int fans_up = 0;
 static int fans_low_ticks = 0;       /* ticks in a row with a judged fan under, while up */
 static int fans_clean_ticks = 0;     /* ticks in a row with every judged fan at its floor (to the count) */
-static double fans_up_at = -1.0;     /* when they first were, this session */
 /* The armed window owes its fans: it has been acknowledged in this run, or
  * it was already open when this engine first heard from the controller (a
  * restart of the daemon under a busy job), so it may have fired. While it
@@ -573,7 +587,7 @@ static int airflow_alarm = 0;        /* latched fan fault, this run session */
 static int fan_would_warned = 0;     /* off gate, would have tripped: once */
 static char pub_fan_gates[COOL_FAN_GATES_JSON_MAX] = "{}";
 
-static double wall_s(void)
+static double mono_s(void)
 {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -588,7 +602,7 @@ static double wall_s(void)
 static int wr_attr(const char *attr, const char *val)
 {
     char path[128];
-    snprintf(path, sizeof(path), "%s%s", sysfs_root(), attr);
+    snprintf(path, sizeof(path), "%s%s", ff_sysfs_root(), attr);
     int fd = open(path, O_WRONLY | O_TRUNC | O_CLOEXEC);
     if (fd < 0)
         return -1;
@@ -615,7 +629,7 @@ static int stop_fault_said = 0;     /* a stop refused in the fault state, said t
 static int cnc_reads_fault(void)
 {
     char path[128], buf[16];
-    snprintf(path, sizeof(path), "%scnc/state", sysfs_root());
+    snprintf(path, sizeof(path), "%scnc/state", ff_sysfs_root());
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0)
         return 0;
@@ -704,7 +718,7 @@ static int wr_attr_long(const char *attr, long val)
 static long rd_long(const char *attr)
 {
     char path[128], buf[24];
-    snprintf(path, sizeof(path), "%s%s", sysfs_root(), attr);
+    snprintf(path, sizeof(path), "%s%s", ff_sysfs_root(), attr);
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0)
         return -1;
@@ -714,6 +728,17 @@ static long rd_long(const char *attr)
         return -1;
     buf[n] = '\0';
     return strtol(buf, NULL, 10);
+}
+
+/* The tick's PIC readings (picsnap.h): the snapshot taken at the tick's
+ * start when it is current, else each attribute read as it is judged.
+ * Every PIC reading of the engine is a tick's. */
+static picsnap_t tick_snap;
+
+static long rd_pic(const char *attr)
+{
+    long v;
+    return picsnap_get(&tick_snap, attr, &v) ? v : rd_long(attr);
 }
 
 /* A coolant reading: 1 with *c in degrees, 0 for none. None is a read
@@ -728,7 +753,7 @@ static long rd_long(const char *attr)
 #define SHORT_ZERO 2
 static int read_temp(const char *attr, float *c, long *rawp, int *overp)
 {
-    long raw = rd_long(attr);
+    long raw = rd_pic(attr);
     if (rawp)
         *rawp = raw;
     if (overp)
@@ -769,7 +794,7 @@ static int cnc_running = 0;             /* this tick's sample */
 static void cnc_state_sample(double now)
 {
     char path[128], buf[16];
-    snprintf(path, sizeof(path), "%scnc/state", sysfs_root());
+    snprintf(path, sizeof(path), "%scnc/state", ff_sysfs_root());
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     ssize_t n = -1;
     if (fd >= 0) {
@@ -1031,6 +1056,20 @@ static void warn(const char *msg)
     pthread_mutex_unlock(&mu);
     fflog(LOG_WARNING, "cool: %s", msg);
 }
+
+/* A warning that changes no verdict goes to the log alone: the one
+ * published reason stays the standing verdict's. */
+static void note(const char *msg)
+{
+    fflog(LOG_WARNING, "cool: %s", msg);
+}
+
+/* A warning that changes no verdict and that the operator is shown: the
+ * log, and a notice of its own kind on the panel (no verdict, nothing to
+ * acknowledge, it blocks nothing); the published reason stays the
+ * standing verdict's. */
+static void warn_notice(const char *msg);
+static void warning_end(const char *prefix);
 
 static float last_up_c = 0;         /* the upstream reading the hold was taken on */
 
@@ -1305,7 +1344,11 @@ static int ext_packages_still(const char *dir, char *who, size_t wlen)
 /* ---------------------------------------------------------- tunables */
 
 /* Tunables resolve env > settings > compiled default. The GFCOOL_* env
- * vars are the bench-debug path and win for the process lifetime; the
+ * vars are root's tuning path on a machine (and the host tests') and win
+ * for the process lifetime; they bypass the settings' legal ranges and
+ * the route's checks between keys, and one past its setting's range
+ * (override_range_warn) or a pair breaking a check (override_pairs_warn)
+ * is said at the start, as the start notice names every override set. The
  * cool_* keys in the shared machine settings are the user-facing store
  * (Machine tab) and are re-read at every run start, so GUI changes
  * apply from the next job with no restart. */
@@ -1367,6 +1410,84 @@ static struct {
     { "GFCOOL_FAN_GRACE_S",      "cool_fan_grace_s",
       FAN_GRACE_S,            &fan_grace_s,     NULL, 0 },
 };
+
+/* cool.h. The gate keys take gates.c's table, the settings route's own;
+ * the rest take cool.h's bounds, which the route validates against too. */
+int cool_setting_range(const char *key, double *lo, double *hi, int *whole)
+{
+    const gate_setting_t *g = gate_setting_find(key);
+    *whole = 0;
+    if (g) {
+        *lo = g->lo;
+        *hi = g->hi;
+    } else if (key && !strcmp(key, "cool_aa_offset_counts")) {
+        *lo = 0.0;
+        *hi = COOL_AA_OFFSET_MAX_COUNTS;
+    } else if (key && (!strcmp(key, "cool_cooldown_s") || !strcmp(key, "cool_cooldown_max_s"))) {
+        *lo = 0.0;
+        *hi = COOL_COOLDOWN_SETTING_MAX_S;
+    } else if (key && !strcmp(key, "cool_temp_offset_c")) {
+        *lo = -COOL_TEMP_OFFSET_MAX_C;
+        *hi = COOL_TEMP_OFFSET_MAX_C;
+    } else if (key && !strcmp(key, "cool_tec_present")) {
+        *lo = 0.0;
+        *hi = 1.0;
+        *whole = 1;
+    } else if (key && !strcmp(key, "cool_intake_fans")) {
+        *lo = 1.0;
+        *hi = 2.0;
+        *whole = 1;
+    } else {
+        return 0;
+    }
+    return 1;
+}
+
+/* A GFCOOL_* override past its setting's legal range: said at the start,
+ * naming the variable, the value and the range. The override stands
+ * (root's tuning path); the warning is the record that it went past what
+ * the settings route takes. */
+static void override_range_warn(const char *env, const char *key, const char *val, int is_unsigned)
+{
+    double lo, hi, v;
+    int whole;
+    char *end;
+    if (!cool_setting_range(key, &lo, &hi, &whole))
+        return;
+    /* The value judged is the one applied: an unsigned tunable takes
+     * strtoul's base-10 reading, so its text must be that number whole
+     * (0x2 applies 0, 5e3 applies 5, 0.5 applies 0). Every key that
+     * takes whole numbers is an unsigned tunable. */
+    if (is_unsigned)
+        v = (double)strtoul(val, &end, 10);
+    else
+        v = strtod(val, &end);
+    if (end != val && *end == '\0' && v >= lo && v <= hi)
+        return;
+    fflog(LOG_WARNING, "cool: %s=%s is outside the %s setting's legal range (%g to %g%s); "
+          "the override stands", env, val, key, lo, hi, whole ? ", whole numbers" : "");
+}
+
+/* GFCOOL_* overrides, with the settings beside them, that break one of
+ * the settings route's checks between keys (gates.h): said at the start,
+ * naming the check. The values stand, as the range warning's do; the
+ * warning changes no value and no gate. */
+static void override_pairs_warn(void)
+{
+    int any = 0;
+    for (size_t i = 0; i < sizeof(tunables) / sizeof(tunables[0]); i++)
+        any |= tunables[i].env_set;
+    if (!any)
+        return;
+    gate_pairs_t p = {
+        temp_max_c, temp_resume_c, temp_critical_c, temp_min_c, temp_start_c, tec_on_c, tec_off_c,
+        fire_q1_alert, fire_q1_critical, fire_q2_alert, fire_q2_critical,
+    };
+    const char *why = gate_pairs_refused(&p);
+    if (why)
+        fflog(LOG_WARNING, "cool: the GFCOOL_ overrides break a check the settings route holds: %s; "
+              "the overrides stand", why);
+}
 
 /* The engine's resolved value for a gate setting (env > settings >
  * default), for the gates table. */
@@ -1671,7 +1792,7 @@ int cool_diag_take(void)
     }
     pthread_mutex_unlock(&mu);
     flowrun_yield("diagnostics");
-    warn("diagnostics own the thermal hardware");
+    warn_notice("diagnostics own the thermal hardware");
     return 0;
 }
 
@@ -1687,6 +1808,7 @@ void cool_diag_release(void)
     diag_owned = 0;
     pub_reason[0] = '\0';
     pthread_mutex_unlock(&mu);
+    warning_end("diagnostics own the thermal hardware");
     fflog(LOG_INFO, "cool: diagnostics handed the thermal hardware back");
 }
 
@@ -1716,7 +1838,7 @@ static void cool_quiet_hold_ex(int on, int with_pump)
     quiet_held = on ? 1 : 0;
     quiet_pump_held = (on && with_pump) ? 1 : 0;
     if (on)
-        quiet_since = wall_s();
+        quiet_since = mono_s();
     pthread_mutex_unlock(&mu);
     if (on)
         flowrun_yield("a quiet hold");
@@ -1735,8 +1857,8 @@ static int quiet_pump_ok_locked(void)
  * in the idle phase with no diagnostic owning the hardware (from the
  * diagnostic's take, before its first tick publishes the phase), so it
  * never stands over the airflow of a run session (AIRFLOW's run duty, a
- * FIRE's smoke airflow), a job's smoke clear or its thermal cooldown, nor
- * under a diagnostic. A run session
+ * FIRE's smoke airflow), a job's smoke clear or its thermal cooldown, the
+ * cooldown airflow a busy engine start took, nor under a diagnostic. A run session
  * publishes its opening under mu at its edge, before the engine opens it,
  * so a hold set before that is seen by the opening tick's late look and
  * released with the session's edge, and one asked for after it is refused:
@@ -1754,14 +1876,18 @@ int cool_quiet_hold_try(int on, int with_pump)
         pthread_mutex_unlock(&mu);
         return -3;
     }
-    if (on && (diag_owned || strcmp(pub_phase, "idle") || (with_pump && !quiet_pump_ok_locked()))) {
+    /* The busy start's cooldown airflow (start_cool: set before the
+     * engine's thread and any caller, cleared by the engine alone) is a
+     * cooldown too, though the phase reads idle. */
+    if (on && (diag_owned || start_cool || strcmp(pub_phase, "idle") ||
+               (with_pump && !quiet_pump_ok_locked()))) {
         pthread_mutex_unlock(&mu);
         return -2;
     }
     quiet_held = on ? 1 : 0;
     quiet_pump_held = (on && with_pump) ? 1 : 0;
     if (on)
-        quiet_since = wall_s();
+        quiet_since = mono_s();
     pthread_mutex_unlock(&mu);
     if (on)
         flowrun_yield("a quiet hold");
@@ -1912,14 +2038,15 @@ static int fan_margin_noted[Fan_N];
 /* The document must always fit its buffer. An oversized one is not
  * published at all, and no verdict reads to every controller as a
  * fault: fire blocked and the job held. Budget: the keys, quotes and
- * separators; the six booleans; the numbers (seq, ts_mono and the two
- * temperatures); and the two bounded strings. */
-#define VERDICT_PUNCTUATION 135
+ * separators; the six booleans; the numbers (seq, ts_mono, the two
+ * temperatures and the warning's number); and the three bounded strings
+ * (the verdict, the reason and the warning). */
+#define VERDICT_PUNCTUATION 165
 #define VERDICT_BOOLEANS     30
-#define VERDICT_NUMBERS      64
-#define VERDICT_BODY_MAX    384
+#define VERDICT_NUMBERS      75
+#define VERDICT_BODY_MAX    512
 _Static_assert(VERDICT_PUNCTUATION + VERDICT_BOOLEANS + VERDICT_NUMBERS +
-               COOL_VERDICT_MAX + COOL_REASON_MAX <= VERDICT_BODY_MAX,
+               COOL_VERDICT_MAX + 2 * COOL_REASON_MAX <= VERDICT_BODY_MAX,
                "the cooling verdict must always fit its buffer: an "
                "unpublished verdict blocks fire and holds the job");
 
@@ -1960,8 +2087,87 @@ _Static_assert(VERDICT_PUNCTUATION + VERDICT_BOOLEANS + VERDICT_NUMBERS +
  * where no other verdict stands, and a controller that must not ask for a
  * press it would then refuse reads this instead. It is read from the
  * attention's own state here, so every document carries it. fire_ok is
- * false whenever it is true. */
+ * false whenever it is true.
+ *
+ * "warning" and "warning_seq" are the latest warning that changes no
+ * verdict (warn_notice) and its notice's number: the number moves with
+ * each notice the panel shows as new, never with a repeat counted on the
+ * last one, so the GRBL controller relays each warning to the sender once.
+ * Two raised before one publish go out on two documents, in order, and a
+ * warning whose condition has cleared leaves the words empty under its
+ * number (pub_warning). They gate nothing: the verdict and the reason are
+ * the same with them or without them. */
 static int attn_ack_waits(void);
+
+/* A new warning's notice onto the document's warning keys, or, while the
+ * document has yet to carry the one there, into the wait for the publish
+ * after (the oldest waiting goes when the wait is full). Under mu. */
+static void warning_raise(const char *text, unsigned seq)
+{
+    if (!pub_warning_new) {
+        snprintf(pub_warning, sizeof(pub_warning), "%s", text);
+        pub_warning_seq = seq;
+        pub_warning_new = 1;
+        pub_warning_ended = 0;
+        return;
+    }
+    if (warn_qn == COOL_NOTICES_N) {
+        memmove(&warn_q[0], &warn_q[1], sizeof(warn_q[0]) * (COOL_NOTICES_N - 1));
+        warn_qn--;
+    }
+    warn_wait_t *w = &warn_q[warn_qn++];
+    snprintf(w->text, sizeof(w->text), "%s", text);
+    w->seq = seq;
+    w->ended = 0;
+}
+
+/* The warning of notice `seq` raised again (a repeat counted on its
+ * notice): in force again, its words back on the file under the same
+ * number, which the controller has relayed already. Under mu. */
+static void warning_again(const char *text, unsigned seq)
+{
+    if (pub_warning_seq == seq) {
+        snprintf(pub_warning, sizeof(pub_warning), "%s", text);
+        pub_warning_ended = 0;
+    }
+    for (int i = 0; i < warn_qn; i++)
+        if (warn_q[i].seq == seq)
+            warn_q[i].ended = 0;
+}
+
+/* A document has carried the warning keys: the next waiting warning takes
+ * them, or else a warning whose condition has cleared comes off (its
+ * number stays). Under mu. */
+static void warning_published(void)
+{
+    pub_warning_new = 0;
+    if (warn_qn > 0) {
+        snprintf(pub_warning, sizeof(pub_warning), "%s", warn_q[0].text);
+        pub_warning_seq = warn_q[0].seq;
+        pub_warning_ended = warn_q[0].ended;
+        pub_warning_new = 1;
+        memmove(&warn_q[0], &warn_q[1], sizeof(warn_q[0]) * (size_t)(warn_qn - 1));
+        warn_qn--;
+    } else if (pub_warning_ended) {
+        pub_warning[0] = '\0';
+        pub_warning_ended = 0;
+    }
+}
+
+/* The condition of the warnings whose words start with `prefix` has
+ * cleared (its words name it): they come off the file once it has carried
+ * them (warning_published). Takes mu. */
+static void warning_end(const char *prefix)
+{
+    size_t n = strlen(prefix);
+    pthread_mutex_lock(&mu);
+    if (!strncmp(pub_warning, prefix, n))
+        pub_warning_ended = 1;
+    for (int i = 0; i < warn_qn; i++)
+        if (!strncmp(warn_q[i].text, prefix, n))
+            warn_q[i].ended = 1;
+    pthread_mutex_unlock(&mu);
+}
 
 /* The document from the published fields, under mu: its length, as
  * snprintf gives it. */
@@ -1971,17 +2177,18 @@ static int verdict_body_locked(char *body, size_t len)
      * sees a stamp from its future. Both readers refuse one, and the
      * cloud client reads with no cache, so a refused read is a lost
      * verdict there. */
-    double stamp = floor(wall_s() * 1000.0) / 1000.0;
+    double stamp = floor(mono_s() * 1000.0) / 1000.0;
     return snprintf(body, len,
         "{\"seq\":%lu,\"ts_mono\":%.3f,\"fire_ok\":%s,"
         "\"verdict\":\"%s\",\"hold\":%s,\"resume_ok\":%s,\"armed\":%s,"
         "\"ack_wait\":%s,\"button_reserved\":%s,"
-        "\"reason\":\"%s\",\"down_c\":%.2f,\"up_c\":%.2f}\n",
+        "\"reason\":\"%s\",\"warning\":\"%s\",\"warning_seq\":%u,"
+        "\"down_c\":%.2f,\"up_c\":%.2f}\n",
         ++verdict_seq, stamp, pub_fire_ok ? "true" : "false",
         pub_verdict, pub_hold ? "true" : "false", pub_hold ? "false" : "true",
         pub_armed_ack ? "true" : "false", pub_ack_wait ? "true" : "false",
         pub_reserved ? "true" : "false",
-        pub_reason, pub_down, pub_up);
+        pub_reason, pub_warning, pub_warning_seq, pub_down, pub_up);
 }
 
 /* The document into place, under pub_mu: 1 when it landed. snprintf
@@ -2000,12 +2207,29 @@ static int verdict_write(const char *body, int n, size_t cap)
     char file[256], tmp[256];
     verdict_path(file, sizeof(file), "cooling.state");
     verdict_path(tmp, sizeof(tmp), ".cooling.state.tmp");
-    int fd = open(tmp, O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0644);
-    if (fd < 0)
-        return 0;
-    int ok = write(fd, body, (size_t)n) == n;
-    close(fd);
-    return ok && rename(tmp, file) == 0;
+    /* A file that does not land leaves the readers the aging one, which
+     * they refuse (every job holds): the first failure of an episode is
+     * said with its cause, and so is the recovery. */
+    static int failing;
+    const char *step = "open";
+    int ok = 0, fd = open(tmp, O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0644);
+    if (fd >= 0) {
+        ok = write(fd, body, (size_t)n) == n;
+        if (!ok)
+            step = "write";
+        close(fd);
+        if (ok && !(ok = rename(tmp, file) == 0))
+            step = "rename";
+    }
+    if (!ok && !failing) {
+        failing = 1;
+        fflog(LOG_ERR, "cool: the verdict file cannot be written (%s: %s): the controllers hold every "
+                       "job until it is", step, strerror(errno));
+    } else if (ok && failing) {
+        failing = 0;
+        fflog(LOG_NOTICE, "cool: the verdict file is written again");
+    }
+    return ok;
 }
 
 /* The acknowledgment off the file now, under pub_mu (mu not held): the
@@ -2043,7 +2267,7 @@ static void verdict_publish(int fire_ok, const char *verdict, int hold,
      * a close or a new window reported since the tick's snapshot has taken
      * the acknowledgment off the file, and this document must not put it
      * back. */
-    double age = rep_at < 0 ? -1 : wall_s() - rep_at;
+    double age = rep_at < 0 ? -1 : mono_s() - rep_at;
     armed_ack = armed_ack && rep_window == tick_window && coolfmt_armed(rep_armed, age, REPORT_TIMEOUT_S);
     int ack_wait = attn_ack_waits();
     if (!reserved)
@@ -2057,6 +2281,7 @@ static void verdict_publish(int fire_ok, const char *verdict, int hold,
     pub_down = have_down ? down : -273.15;
     pub_up = have_up ? up : -273.15;
     int n = verdict_body_locked(body, sizeof(body));
+    warning_published();
     pthread_mutex_unlock(&mu);
     int landed = verdict_write(body, n, sizeof(body));
     pthread_mutex_unlock(&pub_mu);
@@ -2066,7 +2291,7 @@ static void verdict_publish(int fire_ok, const char *verdict, int hold,
     if (reserved && landed) {
         pthread_mutex_lock(&mu);
         if (button_on_file_at < 0)
-            button_on_file_at = wall_s();
+            button_on_file_at = mono_s();
         pthread_mutex_unlock(&mu);
     }
 }
@@ -2074,7 +2299,7 @@ static void verdict_publish(int fire_ok, const char *verdict, int hold,
 double cool_button_on_file_s(void)
 {
     pthread_mutex_lock(&mu);
-    double s = button_on_file_at < 0 ? -1.0 : wall_s() - button_on_file_at;
+    double s = button_on_file_at < 0 ? -1.0 : mono_s() - button_on_file_at;
     pthread_mutex_unlock(&mu);
     return s;
 }
@@ -2124,6 +2349,7 @@ static int attn_lamp_up = 0;
 
 typedef struct {
     unsigned seq;
+    int warning;                        /* a warning's notice: no verdict, nothing cleared */
     char verdict[COOL_VERDICT_MAX];
     char reason[COOL_REASON_MAX];
     double at, cleared_at;
@@ -2143,9 +2369,10 @@ static void notices_publish(void)
     for (int i = 0; i < attn_notice_n; i++) {
         const attn_notice_t *a = &attn_notices[i];
         n = snprintf(pub_notices + o, sizeof(pub_notices) - o,
-                     "%s{\"seq\":%u,\"verdict\":\"%s\",\"reason\":\"%s\",\"at\":%.0f,"
+                     "%s{\"seq\":%u,\"kind\":\"%s\",\"verdict\":\"%s\",\"reason\":\"%s\",\"at\":%.0f,"
                      "\"cleared_at\":%.0f,\"times\":%d}",
-                     i ? "," : "", a->seq, a->verdict, a->reason, a->at, a->cleared_at, a->times);
+                     i ? "," : "", a->seq, a->warning ? "warning" : "cleared", a->verdict, a->reason,
+                     a->at, a->cleared_at, a->times);
         if (n < 0 || (size_t)n >= sizeof(pub_notices) - o - 1) {
             snprintf(pub_notices, sizeof(pub_notices), "[]");   /* never cut */
             return;
@@ -2155,13 +2382,18 @@ static void notices_publish(void)
     snprintf(pub_notices + o, sizeof(pub_notices) - o, "]");
 }
 
-/* Under mu. */
-static void notice_add(const char *verdict, const char *reason, double at, double cleared_at)
+/* A notice: a failure that cleared on its own (its verdict), or a warning
+ * that changes no verdict (warning set, no verdict, never cleared). A
+ * repeat of the last notice counts on it. Under mu. */
+static void notice_put(int warning, const char *verdict, const char *reason, double at, double cleared_at)
 {
-    if (attn_notice_n > 0 && !strcmp(attn_notices[attn_notice_n - 1].verdict, verdict)) {
-        attn_notice_t *a = &attn_notices[attn_notice_n - 1];
-        a->cleared_at = cleared_at;
-        a->times++;
+    attn_notice_t *last = attn_notice_n > 0 ? &attn_notices[attn_notice_n - 1] : NULL;
+    if (last && last->warning == warning &&
+        (warning ? !strncmp(last->reason, reason, sizeof(last->reason) - 1) : !strcmp(last->verdict, verdict))) {
+        last->cleared_at = cleared_at;
+        last->times++;
+        if (warning)
+            warning_again(last->reason, last->seq);
     } else {
         if (attn_notice_n == COOL_NOTICES_N) {
             memmove(&attn_notices[0], &attn_notices[1],
@@ -2170,14 +2402,40 @@ static void notice_add(const char *verdict, const char *reason, double at, doubl
         }
         attn_notice_t *a = &attn_notices[attn_notice_n++];
         a->seq = ++attn_notice_seq;
+        a->warning = warning;
         snprintf(a->verdict, sizeof(a->verdict), "%s", verdict);
         snprintf(a->reason, sizeof(a->reason), "%s", reason);
+        /* The reason goes into JSON as it stands. */
+        for (char *p = a->reason; *p; p++)
+            if (*p == '"' || *p == '\\')
+                *p = '\'';
         a->at = at;
         a->cleared_at = cleared_at;
         a->times = 1;
+        /* A warning the panel shows as new: the verdict document carries
+         * it under its notice's number (a repeat above keeps the number). */
+        if (warning)
+            warning_raise(a->reason, a->seq);
     }
     notices_publish();
+}
+
+/* Under mu. */
+static void notice_add(const char *verdict, const char *reason, double at, double cleared_at)
+{
+    notice_put(0, verdict, reason, at, cleared_at);
     fflog(LOG_NOTICE, "cool: %s cleared on its own after %.0f s", verdict, cleared_at - at);
+}
+
+/* A warning that changes no verdict and no reason: the log, a notice of the
+ * warning kind on the panel, and the verdict document's warning keys, which
+ * the GRBL controller relays to the sender. */
+static void warn_notice(const char *msg)
+{
+    fflog(LOG_WARNING, "cool: %s", msg);
+    pthread_mutex_lock(&mu);
+    notice_put(1, "", msg, (double)time(NULL), 0.0);
+    pthread_mutex_unlock(&mu);
 }
 
 void cool_notices_dismiss(unsigned upto)
@@ -2377,7 +2635,6 @@ static void flood_apply(int on, double now)
         fans_up = 0;
         fans_low_ticks = 0;
         fans_clean_ticks = 0;
-        fans_up_at = -1.0;
         memset(fan_lost, 0, sizeof(fan_lost));
         fan_would_warned = 0;
         memset(fan_margin_noted, 0, sizeof(fan_margin_noted));
@@ -2422,6 +2679,10 @@ static void flood_apply(int on, double now)
             pub_reason[0] = '\0';
             pthread_mutex_unlock(&mu);
         }
+        /* The session's own warnings end with it. */
+        warning_end("laser supply power-good");
+        warning_end("head accelerometer");
+        warning_end("warm-up stalled");
         cool_state = Cool_Smoke;
         phase_until = now + (session_armed ? (double)smoke_s : 0.0);
         /* A fan fault is the session's: its verdict and its hold end with
@@ -2585,10 +2846,60 @@ static void latch_hold_tick(void)
 static int diag_emission_live = 0;
 
 /* One engine tick at 1 Hz. */
+/* The PIC's own health in this log, beside the SENSOR verdict its
+ * readings give: the sampler's failed reads and its resyncs (pic/errors,
+ * pic/resyncs, which touch no bus), looked at every PIC_HEALTH_S. A count
+ * of failed reads that grew is a PIC that stopped answering, said once
+ * until a look finds it still; a resync is said as it comes; attributes
+ * that cannot be read are a PIC the module never found, said once. */
+#define PIC_HEALTH_S 10.0
+static void pic_health(double now)
+{
+    static double at = -1.0;
+    static long errs = -1, resyncs = -1;
+    static int failing, missing_said;
+    if (at >= 0.0 && now - at < PIC_HEALTH_S)
+        return;
+    at = now;
+    long e = rd_long("pic/errors"), r = rd_long("pic/resyncs");
+    if (e < 0 || r < 0) {
+        if (!missing_said) {
+            missing_said = 1;
+            fflog(LOG_ERR, "cool: the PIC's counts cannot be read (pic/errors, pic/resyncs): a PIC the "
+                            "module never found reads nothing, and its readings are unreadable");
+        }
+        return;
+    }
+    if (errs >= 0 && e > errs && !failing) {
+        failing = 1;
+        fflog(LOG_ERR, "cool: the PIC stopped answering: %ld failed reads in %.0f s (%ld since the "
+                       "probe): its readings are unreadable until it answers", e - errs, PIC_HEALTH_S, e);
+    } else if (failing && e == errs) {
+        failing = 0;
+        fflog(LOG_NOTICE, "cool: the PIC answers again (%ld failed reads since the probe)", e);
+    }
+    if (resyncs >= 0 && r > resyncs)
+        fflog(LOG_WARNING, "cool: the PIC was brought back in step (%ld resyncs since the probe)", r);
+    errs = e;
+    resyncs = r;
+}
+
+static void engine_tick_body(void);
+
+/* One tick, its PIC readings one round (picsnap.h): the lid IR at the fire
+ * watch and the coolant at read_temp come from one snapshot when it is
+ * current, else from their attributes. */
 static void engine_tick(void)
 {
-    double now = wall_s();
+    picsnap_take(&tick_snap, ff_sysfs_root());
+    engine_tick_body();
+}
+
+static void engine_tick_body(void)
+{
+    double now = mono_s();
     cnc_state_sample(now);
+    pic_health(now);
 
     /* Diagnostics own the hardware between cool_diag_take and
      * cool_diag_release: publish the phase, keep fire blocked, and touch
@@ -2652,10 +2963,11 @@ static void engine_tick(void)
         armed = 0;
         if (at >= 0 && !silent_warned && (flood_on || cool_state == Cool_Run)) {
             silent_warned = 1;
-            warn("controller went silent - standing down");
+            warn_notice("controller went silent - standing down");
         }
-    } else {
+    } else if (silent_warned) {
         silent_warned = 0;
+        warning_end("controller went silent");
     }
 
     /* A short's fail tier ends when the job does: a fresh report of idle
@@ -2700,10 +3012,10 @@ static void engine_tick(void)
     pthread_mutex_unlock(&mu);
     if (quiet && ((flood && !flood_on) || armed_rose)) {
         cool_quiet_hold_ex(0, 0);
-        warn("quiet hold released: a run session opened");
+        note("quiet hold released: a run session opened");
     } else if (quiet && quiet_age > (double)COOL_QUIET_HOLD_MAX_S) {
         cool_quiet_hold_ex(0, 0);
-        warn("quiet hold released: it ran out of time");
+        note("quiet hold released: it ran out of time");
     }
     /* The hold's fans, as its flag now stands, before anything below
      * writes a fan. */
@@ -2751,7 +3063,7 @@ static void engine_tick(void)
             pthread_mutex_unlock(&mu);
             if (late_quiet) {
                 cool_quiet_hold_ex(0, 0);
-                warn("quiet hold released: a run session opened");
+                note("quiet hold released: a run session opened");
                 quiet_apply();
             }
             /* The session start reloaded the settings: resolve the
@@ -2774,7 +3086,7 @@ static void engine_tick(void)
         long pg = rd_long("cnc/laser_pgood_sampled");
         if (pg >= 0 && pg < 128) {
             pgood_warned = 1;
-            warn("laser supply power-good dropped during the armed window");
+            warn_notice("laser supply power-good dropped during the armed window");
             senslog_event("laser supply power-good dropped during the armed window");
         }
     }
@@ -2786,7 +3098,7 @@ static void engine_tick(void)
         char msg[64];
         snprintf(msg, sizeof(msg),
                  "stepper driver fault reported (mask %ld)", faults);
-        warn(msg);
+        note(msg);
         senslog_event(msg);
     }
     if (faults >= 0)
@@ -2810,7 +3122,7 @@ static void engine_tick(void)
     for (int i = 0; i < 4; i++) {
         char attr[20];
         snprintf(attr, sizeof(attr), "pic/lid_ir_%d", i + 1);
-        ir[i] = rd_long(attr);
+        ir[i] = rd_pic(attr);
         if (ir[i] < 0 || ir[i] > 1023) {
             if (!blind_ch)
                 blind_ch = i + 1;
@@ -2931,7 +3243,8 @@ static void engine_tick(void)
      * down for the session, said once; the next session tries again.
      * The engine owns the bus handle: every arm claims it first, opening
      * it when none is open, and a setup check only borrows the part,
-     * never while the watch is armed (accel.h). */
+     * never while the watch is armed (accel.h). A watch that cannot arm
+     * holds no job: the job runs on without it. */
     {
         int want = armed && (accel_x_alert > 0 || accel_y_alert > 0 ||
                              accel_abort > 0);
@@ -2939,8 +3252,8 @@ static void engine_tick(void)
             crash_poll_errs < 3) {
             if (crash_hw_open() != 0) {
                 crash_hw_state = -1;
-                warn("head accelerometer not answering - crash watch off "
-                     "for this session");
+                warn_notice("head accelerometer not answering - crash watch off "
+                            "for this session");
             } else if (crash_hw_arm((int)accel_x_alert, (int)accel_y_alert,
                                     (int)accel_abort) == 0) {
                 crash_hw_state = 1;
@@ -2953,8 +3266,8 @@ static void engine_tick(void)
                 info(msg);
             } else {
                 crash_hw_state = -1;
-                warn("head accelerometer arm failed - crash watch off "
-                     "for this session");
+                warn_notice("head accelerometer arm failed - crash watch off "
+                            "for this session");
             }
         } else if (!want && crash_hw_armed) {
             crash_hw_disarm();
@@ -2998,8 +3311,8 @@ static void engine_tick(void)
                 crash_hw_disarm();
                 crash_hw_armed = 0;
                 crash_alert_stand_down();
-                warn("head accelerometer stopped answering - crash watch "
-                     "down for this session");
+                warn_notice("head accelerometer stopped answering - crash watch "
+                            "down for this session");
             }
         }
         pthread_mutex_lock(&mu);
@@ -3130,7 +3443,6 @@ static void engine_tick(void)
             fans_clean_ticks = 0;
         } else if (up_now) {
             if (!fans_up) {
-                fans_up_at = now;
                 if (armed && run)
                     info("fans at their floors in the armed window");
             }
@@ -3393,7 +3705,6 @@ static void engine_tick(void)
             fans_up = 0;
             fans_low_ticks = 0;
             fans_clean_ticks = 0;
-            fans_up_at = -1.0;
             char msg[96];
             snprintf(msg, sizeof(msg),
                      "warm-up not needed: coolant %.1f C at the %.0f C start gate - run",
@@ -3428,7 +3739,6 @@ static void engine_tick(void)
             fans_up = 0;
             fans_low_ticks = 0;
             fans_clean_ticks = 0;
-            fans_up_at = -1.0;
             char msg[96];
             snprintf(msg, sizeof(msg),
                      "warm-up complete: coolant %.1f C at the %.0f C start "
@@ -3437,6 +3747,7 @@ static void engine_tick(void)
             pthread_mutex_lock(&mu);
             pub_reason[0] = '\0';
             pthread_mutex_unlock(&mu);
+            warning_end("warm-up stalled");
         } else if (bulk >= warmup_last_up + WARMUP_STALL_C) {
             warmup_last_up = bulk;
             warmup_progress_at = now;
@@ -3448,7 +3759,7 @@ static void engine_tick(void)
                      "warm-up stalled: coolant %.1f C flat for %d s, gate "
                      "%.0f C - lower it or warm the room",
                      bulk, WARMUP_STALL_S, warmup_gate_c);
-            warn(msg);
+            warn_notice(msg);
         }
     }
 
@@ -3592,12 +3903,19 @@ static void engine_tick(void)
             phase_until = now + (double)cooldown_max_s;  /* ring still live */
         } else if (recovered || now >= phase_until) {
             if (!recovered) {
-                warn("thermal cooldown timed out above the resume gate");
+                warn_notice("thermal cooldown timed out above the resume gate");
                 senslog_event("thermal cooldown timed out above the resume gate");
+                cooldown_warned = 1;
             }
             cool_state = Cool_Idle;
             fans_apply_phase();
         }
+    }
+    /* A timed-out cooldown's warning stands while the coolant reads over
+     * the resume gate. */
+    if (cooldown_warned && have_up && up <= temp_resume_c) {
+        cooldown_warned = 0;
+        warning_end("thermal cooldown timed out");
     }
 
     /* The TEC. Wanted only with the part declared present, a reading in
@@ -3760,7 +4078,8 @@ static void engine_tick(void)
                      "hold", fans_low_name);
         /* Nothing else standing, and the packages keep the window waiting:
          * the reason says so while the job waits, dark: the GRBL controller
-         * relays it to the sender, and the panel shows it. */
+         * relays the reason to the sender (as it relays each warning, from
+         * the warning keys), and the panel shows it. */
         else if (!strcmp(verdict, "OK") && ext_unfrozen)
             snprintf(pub_reason, sizeof(pub_reason), "%s", ext_wait_words);
         else if (!strncmp(pub_reason, "QUIET: ", 7) || !strncmp(pub_reason, "BUTTON: ", 8) ||
@@ -3891,6 +4210,7 @@ void cool_init(void)
                       tunables[i].env, opt);
                 continue;
             }
+            override_range_warn(tunables[i].env, tunables[i].key, opt, tunables[i].u != NULL);
             tunables[i].env_set = 1;
             if (tunables[i].f)
                 *tunables[i].f = strtof(opt, NULL);
@@ -3899,6 +4219,7 @@ void cool_init(void)
         }
     }
     conf_reload();
+    override_pairs_warn();
 
     mkdir(verdict_dir(), 0755);
 
@@ -4036,7 +4357,7 @@ static int state_report(int checked, unsigned gen, const char *mode, int armed,
         pthread_mutex_unlock(&pub_mu);
         return -2;
     }
-    double now = wall_s();
+    double now = mono_s();
     int was_open = coolfmt_armed(rep_armed, rep_at < 0 ? -1 : now - rep_at, REPORT_TIMEOUT_S);
     int opens = armed && !was_open;
     if (opens) {
@@ -4065,7 +4386,7 @@ static int state_report(int checked, unsigned gen, const char *mode, int armed,
 double cool_report_age(void)
 {
     pthread_mutex_lock(&mu);
-    double age = rep_at < 0 ? -1.0 : wall_s() - rep_at;
+    double age = rep_at < 0 ? -1.0 : mono_s() - rep_at;
     pthread_mutex_unlock(&mu);
     return age;
 }
@@ -4092,7 +4413,7 @@ int cool_status_json(char *buf, size_t len)
      * keeps every report out meanwhile. */
     pthread_mutex_lock(&pub_mu);
     pthread_mutex_lock(&mu);
-    double age = rep_at < 0 ? -1 : wall_s() - rep_at;
+    double age = rep_at < 0 ? -1 : mono_s() - rep_at;
     int open_now = coolfmt_armed(rep_armed, age, REPORT_TIMEOUT_S);
     pthread_mutex_unlock(&mu);
     if (!open_now)
@@ -4122,7 +4443,7 @@ int cool_status_json(char *buf, size_t len)
 int cool_armed(void)
 {
     pthread_mutex_lock(&mu);
-    double age = rep_at < 0 ? -1 : wall_s() - rep_at;
+    double age = rep_at < 0 ? -1 : mono_s() - rep_at;
     int armed = coolfmt_armed(rep_armed, age, REPORT_TIMEOUT_S);
     pthread_mutex_unlock(&mu);
     return armed;
@@ -4155,13 +4476,15 @@ int cool_gates_off_json(char *buf, size_t len)
 void cool_view(cool_view_t *v)
 {
     pthread_mutex_lock(&mu);
-    double age = rep_at < 0 ? -1 : wall_s() - rep_at;
+    double age = rep_at < 0 ? -1 : mono_s() - rep_at;
     snprintf(v->phase, sizeof(v->phase), "%s", pub_phase);
     snprintf(v->verdict, sizeof(v->verdict), "%s", pub_verdict);
     snprintf(v->reason, sizeof(v->reason), "%s", pub_reason);
     v->hold = pub_hold;
     v->fire_ok = pub_fire_ok;
     v->armed = coolfmt_armed(rep_armed, age, REPORT_TIMEOUT_S);
+    v->down_c = pub_down;
+    v->up_c = pub_up;
     pthread_mutex_unlock(&mu);
 }
 

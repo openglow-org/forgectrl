@@ -39,6 +39,10 @@
 #     the Motion check over an operator's stop: the stop stands after the
 #       check's hand-back, and the operator's start brings the controller
 #       back
+#     the Cloud header step over a switch back to GRBL that is refused:
+#       the step ends with its reason and no result, its cloud switch
+#       unstored; refused for about 1 s, the switch back is retried and the
+#       step passes, and an aborted step's switch back is retried the same
 #     the bed check: an unhomed machine is refused with nothing written
 #       and the envelope never opened; homed, a lid nobody closes ends the
 #       check with its reason, the envelope never opened; every prompt is
@@ -58,10 +62,14 @@
 #     laser_floor_density unwritten at either question; the program's
 #     ;keys=floor-off reaches the controller as M102 with the floor 0 and
 #     the dose curve off, the keys are as they were after the burn, and
-#     the pick 8 writes the floor 10
+#     the pick 8 writes the floor 10; a burn ended in its stream reads the
+#     refusal of its G92.1 on its own connection, past the lines an
+#     earlier session left unread, and a burn the operator aborts waits
+#     for a late $X answer, then reads and says its G92.1's refusal too
 #   the Motion check ended in its lens passes, its probe passing on a
 #     stand-in head accelerometer: the lens is swept again before the
-#     controller comes back; run whole, the crash watch's borrow for the
+#     controller comes back; a lens that jams after the probe's hunt ends
+#     the check at the reference's bound; run whole, the crash watch's borrow for the
 #     jogs is refused (no i2c bus on a host) and the machine is handed
 #     back from the loopback posture
 #   the Lens travel check: the fallback window written (no i2c bus on a
@@ -110,8 +118,6 @@ T=$(mktemp -d)
 SYS=$T/sys
 REC=$T/data/setup.json
 CONF=$T/data/forgefirm.conf
-# The lens's sysfs: none (no head) but in the burn's case
-LENS_SYS=$T/no-head
 GRBL_PORT=18471
 PID=
 LPID=
@@ -166,7 +172,7 @@ start_daemon() {
         GF_RUN_DIR="$T/run" GF_SYSFS_ROOT="$SYS/" GF_SWITCH_DEV="$T/switches" GF_IIO_ROOT="$T/iio" \
         GF_SWITCH_WORD_FILE="$T/switches" GF_PULSE_DEV="$T/pulse" LD_PRELOAD="$T/swshim.so $T/timeshim.so" \
         GF_LED_ROOT="$T/leds" FORGECTRL_WIZ_SHOTS="$T/shots" GF_PRESS_RES_S=3 \
-        GF_SYSFS_DIR="$LENS_SYS" GF_LENS_STEP_US=20000 HOST_GRBL_PORT=$GRBL_PORT \
+        GF_LENS_STEP_US=20000 GF_GRBL_RETURN_S=2 HOST_GRBL_PORT=$GRBL_PORT \
         FORGECTRL_GRBL_BIN="$T/bin/grbl" FORGECTRL_CLOUD_BIN="$T/bin/cloud" \
         FORGECTRL_PORT=$HTTP_PORT FORGECTRL_TLS_PORT=$TLS_PORT \
         "$BUILD/forgectrl" >> "$T/out" 2>&1 &
@@ -236,7 +242,8 @@ at_rest
 for ch in 1 2 3; do mkdir -p "$T/leds/button_led_$ch"; done
 echo 8 > "$T/switches"
 # sw <word>: the switch word, replaced whole (bit 3 the lid closed, bit 2
-# the button held)
+# the button held); sw '<word> x': each reading thread's first read takes
+# the word, and its later reads fail
 printf '#!/bin/sh\necho "$1" > "%s/switches.new" && mv "%s/switches.new" "%s/switches"\n' "$T" "$T" "$T" > "$T/bin/sw"
 chmod +x "$T/bin/sw"
 sw() { "$T/bin/sw" "$1"; }
@@ -247,8 +254,9 @@ echo "cool_intake_fans = 1" > "$CONF"
 # The readers' switch-state request (EVIOCGSW) on the switch device,
 # answered from the switch word; every other request goes through. For
 # the burn's case it also points the Grbl socket (port 23 on loopback)
-# at HOST_GRBL_PORT, and the dose keys' saved-keys marker into the data
-# directory, as curverec_test's wrapped fopen does.
+# at HOST_GRBL_PORT, the dose keys' saved-keys marker into the data
+# directory, as curverec_test's wrapped fopen does, and the cloud client's
+# capture marker (/run/gfcloud-capture) into the run directory.
 cat > "$T/swshim.c" <<'EOF'
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -260,6 +268,7 @@ cat > "$T/swshim.c" <<'EOF'
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 
 int connect(int fd, const struct sockaddr *sa, socklen_t len)
 {
@@ -287,9 +296,13 @@ int connect(int fd, const struct sockaddr *sa, socklen_t len)
 
 static const char *moved(const char *path, char *buf, size_t len)
 {
-    const char *d = getenv("FORGECTRL_DATA_DIR");
+    const char *d = getenv("FORGECTRL_DATA_DIR"), *r = getenv("GF_RUN_DIR");
     if (d && path && !strcmp(path, "/data/forgefirm/curverec.saved")) {
         snprintf(buf, len, "%s/curverec.saved", d);
+        return buf;
+    }
+    if (r && path && !strcmp(path, "/run/gfcloud-capture")) {
+        snprintf(buf, len, "%s/gfcloud-capture", r);
         return buf;
     }
     return path;
@@ -328,11 +341,39 @@ int ioctl(int fd, unsigned long req, ...)
     va_start(ap, req);
     void *arg = va_arg(ap, void *);
     va_end(ap);
+    /* the device's name: the switches', or what the switch word's file
+     * with .name holds */
+    if (_IOC_TYPE(req) == 'E' && _IOC_NR(req) == _IOC_NR(EVIOCGNAME(0)) && _IOC_DIR(req) == _IOC_READ) {
+        char p[512], name[32] = "switches";
+        const char *wf = getenv("GF_SWITCH_WORD_FILE");
+        snprintf(p, sizeof(p), "%s.name", wf ? wf : "");
+        FILE *f = fopen(p, "r");
+        if (f) {
+            if (fscanf(f, "%31s", name) != 1)
+                name[0] = '\0';
+            fclose(f);
+        }
+        return snprintf(arg, _IOC_SIZE(req), "%s", name) + 1;
+    }
     if (_IOC_TYPE(req) == 'E' && _IOC_NR(req) == _IOC_NR(EVIOCGSW(0)) && _IOC_DIR(req) == _IOC_READ) {
         const char *wf = getenv("GF_SWITCH_WORD_FILE");
         FILE *f = wf ? fopen(wf, "r") : NULL;
         unsigned long word;
-        int got = f && fscanf(f, "%lu", &word) == 1;
+        char then[8] = "";
+        int got = f && fscanf(f, "%lu %7s", &word, then) >= 1;
+        /* "<word> x": each thread's first read of this word takes it,
+         * and its later reads fail */
+        if (got && then[0]) {
+            static __thread struct stat seen;
+            static __thread int reads;
+            struct stat st;
+            if (fstat(fileno(f), &st) == 0 && (st.st_ino != seen.st_ino
+                                               || st.st_mtim.tv_nsec != seen.st_mtim.tv_nsec)) {
+                seen = st;
+                reads = 0;
+            }
+            got = reads++ == 0;
+        }
         if (f)
             fclose(f);
         if (!got)
@@ -409,9 +450,19 @@ echo \$\$ >> "$T/ctl.pids"
 echo \$\$ > "$T/ctl.pid"
 printf '%s\n' "\$GF_REPORT_SECRET" > "$T/ctl.secret.new"
 mv "$T/ctl.secret.new" "$T/ctl.secret"
+[ ! -e "$T/ctl.report" ] || curl -s -o /dev/null -X POST -H "X-ForgeFIRM-Report: \$GF_REPORT_SECRET" "$URL/cool/state?mode=idle&armed=0"
 exec sleep 600
 EOF
-printf '#!/bin/sh\necho "$0" >> "%s/cloud.started"\n' "$T" > "$T/bin/cloud"
+# The cloud client's stand-in: it records its start and exits, or, while
+# $T/cloud.stay stands, reports in to the cooling engine and stays up.
+cat > "$T/bin/cloud" <<EOF
+#!/bin/sh
+echo "\$0" >> "$T/cloud.started"
+[ -e "$T/cloud.stay" ] || exit 0
+echo \$\$ >> "$T/ctl.pids"
+curl -s -o /dev/null -X POST -H "X-ForgeFIRM-Report: \$GF_REPORT_SECRET" "$URL/cool/state?mode=idle&armed=0"
+exec sleep 600
+EOF
 chmod +x "$T/bin/grbl" "$T/bin/cloud"
 
 # A first start reads the documents' hashes and the required steps; the
@@ -770,16 +821,24 @@ expect '200|True|True|0' "$(run '"%s|%s|%s|%d" % (d["start"], bool(d["dark"]["er
     "a failing judge ends the check with an error, no result, and no question"
 expect '' "$(recv sensors)" "and the record carries no sensors"
 at_rest
-# Both coolant channels at the converter's rail (an open sensor): a count
-# that is no temperature is no sample, so the check has no coolant reading
+# Readings that cannot be taken, in one run, each named in the one error:
+# both coolant channels at the converter's rail (an open sensor: a count
+# that is no temperature is no sample, so no coolant reading); a lid IR
+# channel that holds no number (a dead fire-watch input, not a skip); and
+# an HV current that cannot be read at all. Each is unread, never 0.
 echo 1023 > "$SYS/pic/water_temp_1"
 echo 1023 > "$SYS/pic/water_temp_2"
+echo x > "$SYS/pic/lid_ir_2"
+rm -f "$SYS/pic/hv_current"
 check sensors
-expect '200|True|True' "$(run '"%s|%s|%s" % (d["start"], "unreadable" in (d["dark"]["error"] or ""), d["dark"]["result"] is None)')" \
-    "coolant at the rail: the check ends with the sensor unreadable, no result"
+expect '200|True|True|True|True' "$(run '"%s|%s|%s|%s|%s" % (d["start"], "a coolant temperature is unreadable" in (d["dark"]["error"] or ""), "lid IR 2 unreadable" in (d["dark"]["error"] or ""), "HV current unreadable" in (d["dark"]["error"] or ""), d["dark"]["result"] is None)')" \
+    "coolant at the rail, a lid IR channel with no number and an HV current unreadable: the check names all three, no result"
 at_rest
 check sensors
 expect '200||0' "$(run '"%s|%s|%d" % (d["start"], d["dark"]["error"], len(d["prompts"]))')" "at rest: no error, no question"
+# No head accelerometer here: the check says it watched nothing
+expect 'False|True' "$(run '"%s|%s" % (d["dark"]["result"]["accel_watched"], any("accelerometer not watched" in l for l in d["dark"]["log"]))')" \
+    "an accelerometer never watched: the result and the log say so"
 expect 'True|1' "$(run '"%s|%s" % (all(k in d["dark"]["result"] for k in ("coolant_down_c", "coolant_up_c", "lid_ir_max", "laser_pgood", "hv_current_max", "exhaust_rpm_idle", "intake_rpm_idle")), d["dark"]["result"]["laser_pgood"])')" \
     "the result carries the readings, power-good 1"
 expect 1 "$(recv sensors)" "the record carries sensors at version 1"
@@ -887,6 +946,58 @@ expect 'lid-close|the lid was not closed within 10 min|True' \
     "a lid nobody closes ends the check with its reason, and no result"
 sw 8
 
+echo "== the switches check over a switch word that cannot be read"
+# The lid-open wait reads a failed read as unreadable, never as the word
+# of zeros that would satisfy it. A wait that passed it would ask for the
+# lid's close next, whose deadline the clock stand-in puts 10 s off (the
+# flag set at the lid-open prompt, taken off at the lid-close prompt).
+OLD=$(ctl_pid)
+# the controller's own state, current and idle: the check takes no
+# machine whose state it cannot know
+python3 -c 'import json, sys, time
+json.dump({"ts_mono": round(time.monotonic(), 3), "state": "Idle", "alarm": 0, "connected": False,
+           "laser": {"armed": False, "arming": False, "model": "density"}}, open(sys.argv[1], "w"),
+          separators=(",", ":"))' "$T/run/grbl.state"
+check switches "on:lid-open=$T/bin/sw x; : > $T/timeshift.mono" "on:lid-close=rm -f $T/timeshift.mono"
+rm -f "$T/timeshift.mono"
+# The waits the session log names, each with how it ended: the lid-open
+# wait alone, ended unread, none seen and none after it.
+expect 'lid-open|the switches could not be read|True|lid-open=unread' \
+    "$(run '"%s|%s|%s|%s" % ("|".join(p["id"] for p in d["prompts"]), d["dark"]["error"], d["dark"]["result"] is None, ",".join(l.split(" ", 1)[1].split(":")[0] + ("=seen" if l.endswith(": seen") else "=unread") for l in d["dark"]["log"] if l.endswith(": seen") or l.endswith(": the switches could not be read")))')" \
+    "an unreadable switch word ends the lid-open wait unread, no wait after it, and no result"
+sw 8
+up || bad "no controller after the switches check"
+# A machine without the interlock connector judges the loop on one read
+# once the button is released: the release is seen, and that read fails
+# ("8 x"), so nothing is judged and no interlock recorded.
+OLD=$(ctl_pid)
+python3 -c 'import json, sys, time
+json.dump({"ts_mono": round(time.monotonic(), 3), "state": "Idle", "alarm": 0, "connected": False,
+           "laser": {"armed": False, "arming": False, "model": "density"}}, open(sys.argv[1], "w"),
+          separators=(",", ":"))' "$T/run/grbl.state"
+check switches "on:lid-open=$T/bin/sw 0" "on:lid-close=$T/bin/sw 8" "on:button-press=$T/bin/sw 12" \
+    "on:button-release=$T/bin/sw '8 x'"
+expect 'lid-open|lid-close|button-press|button-release|the switches could not be read|True' \
+    "$(run '"%s|%s|%s" % ("|".join(p["id"] for p in d["prompts"]), d["dark"]["error"], d["dark"]["result"] is None)')" \
+    "the interlock's one read failing on a machine without the connector: that reason, no interlock recorded"
+rm -f "$T/run/grbl.state"
+sw 8
+up || bad "no controller after the switches check"
+
+echo "== a switch device of another name"
+# The switch device must report the switches' name: one that reports
+# another is not read, and the lid reads not closed though the word says
+# closed. A read that fails (x) makes the status reader open the device
+# again, which is where the name is checked.
+lid() { curl -s "$URL/status" | python3 -c 'import json, sys; print(json.load(sys.stdin)["switches"]["lid"])'; }
+echo gpio-keys > "$T/switches.name"
+sw x
+lid > /dev/null
+sw 8
+expect False "$(lid)" "a device that reports another name is not read: the lid not closed"
+rm -f "$T/switches.name"
+expect True "$(lid)" "the switches' name again: the lid closed"
+
 echo "== a stepper fault, an operator's stop, and the checks"
 # A controller that exits over a stepper fault is not started into it: a
 # motion fault in its own words, named a stepper fault for the panel's
@@ -908,6 +1019,9 @@ check cloud.header
 expect '|cloud mode is off' "$(run '"%s|%s" % (d["dark"]["error"], (d["dark"]["result"] or {}).get("skipped"))')" \
     "with cloud mode off the Cloud header step is skipped, the motion fault or not"
 expect 200 "$(post /settings "$TOKEN" -d cloud_enabled=1 --data-urlencode "phrase=I UNDERSTAND")" "cloud mode on is 200"
+# The stored mode is the mode that runs: selecting cloud is POST /mode's
+expect 409 "$(post /settings "$TOKEN" -d controller_mode=cloud)" "controller_mode=cloud with cloud mode on is 409"
+said "switch to cloud mode with POST /mode"
 check cloud.header
 expect true "$(run 'json.dumps("motion fault" in (d["dark"]["error"] or ""))')" \
     "with cloud mode on it refuses to start under the motion fault ($(run 'd["dark"]["error"]'))"
@@ -919,6 +1033,51 @@ expect 200 "$(run 'd["start"]')" "the Motion check starts over the stepper fault
 echo idle > "$SYS/cnc/state"
 echo 0 > "$SYS/cnc/faults"
 up || bad "no controller after the Motion check over a stepper fault"
+
+echo "== the Cloud header step over a switch back to GRBL that is refused"
+# The step's switch back is retried while it is refused (GF_GRBL_RETURN_S
+# puts its window at 2 s); one still refused ends the step with its
+# reason, never a pass. The cloud client's stand-in stays up and reports
+# in; the capture it would write arrives at the print's prompt, and the
+# kernel reads running from then on, so the switch back is refused.
+printf '{"captured": "now", "job_id": "j", "tags": {"AA1": 1, "ZZ1": 2}, "limits": {}}\n' > "$T/capture.json"
+expect 200 "$(post /settings "$TOKEN" -d cloud_enabled=1 --data-urlencode "phrase=I UNDERSTAND")" "cloud mode on is 200"
+: > "$T/cloud.stay"
+OLD=$(ctl_pid)
+check cloud.header "on:print=echo running > $SYS/cnc/state; cp $T/capture.json $T/run/cloud-header.json" answer:print=Continue
+expect 'print|True|True' "$(run '"%s|%s|%s" % ("|".join(p["id"] for p in d["prompts"]), "could not return to GRBL mode" in (d["dark"]["error"] or ""), d["dark"]["result"] is None)')" \
+    "a switch back the kernel refuses ends the step with its reason, and no result ($(run 'd["dark"]["error"]'))"
+echo idle > "$SYS/cnc/state"
+expect 'not cloud' "$(grep -q '^controller_mode *= *cloud' "$CONF" && echo cloud || echo not cloud)" \
+    "the step's switch to cloud mode is not stored: no controller_mode = cloud in the settings file"
+rm -f "$T/cloud.stay"
+: > "$T/ctl.report"
+expect 200 "$(post /mode "$TOKEN" -d controller=grbl)" "the switch back by hand is 200"
+up || bad "no controller after the Cloud header step"
+# A refusal that clears inside the window is retried to a pass: the
+# kernel reads running from the print's prompt to about 1 s into the
+# switch back.
+: > "$T/cloud.stay"
+OLD=$(ctl_pid)
+check cloud.header "on:print=echo running > $SYS/cnc/state; cp $T/capture.json $T/run/cloud-header.json" answer:print=Continue \
+    "onphase:back to GRBL mode=(sleep 1; echo idle > $SYS/cnc/state) &"
+expect '|2' "$(run '"%s|%s" % (d["dark"]["error"] or "", (d["dark"]["result"] or {}).get("tag_count"))')" \
+    "a switch back refused for about 1 s is retried, and the step passes with its result"
+up || bad "no controller after the Cloud header step's retried switch back"
+# An abort during the step, the kernel busy for about 1 s: the exit's
+# switch back is retried too, and the mode is grbl after it.
+OLD=$(ctl_pid)
+check cloud.header "on:print=echo running > $SYS/cnc/state" answer:print=Continue \
+    "abortat:waiting for the print's header" "onphase:waiting for the print's header=(sleep 1; echo idle > $SYS/cnc/state) &"
+mode
+expect 'True|grbl' "$(run 'str(bool(d.get("aborted_at")))')|$(jget "$T/mode.json" 'd["mode"]')" \
+    "an aborted step's switch back, refused for about 1 s, is retried: the mode is grbl after it"
+echo idle > "$SYS/cnc/state"
+rm -f "$T/cloud.stay"
+[ "$(jget "$T/mode.json" 'd["mode"]')" = grbl ] || post /mode "$TOKEN" -d controller=grbl > /dev/null
+up || bad "no controller after the aborted Cloud header step"
+rm -f "$T/ctl.report" "$T/cloud.started"
+expect 200 "$(post /settings "$TOKEN" -d cloud_enabled=0)" "cloud mode off again is 200"
 # A check takes the machine for its own reason and gives back only that:
 # the operator's stop made before it stands after its hand-back. A check
 # that needs a controller of its own refuses to start under the stop.
@@ -1049,10 +1208,34 @@ def reporter():
         time.sleep(0.5)
 def serve(c):
     c.sendall(b"Grbl 1.1h ['$' for help]\r\n")
-    lit = False
+    lit = held = False
     for raw in c.makefile('rb'):
         line = raw.decode().strip()
         open(T + '/burn.log', 'a').write(line + '\n')
+        # port.hold: the first M3 or M4 held unanswered, and every line
+        # after it on that connection, nothing lit
+        if held or (line[:2] in ('M3', 'M4') and os.path.exists(T + '/port.hold')):
+            held = True
+            continue
+        # port.slowx: $X answered 0.5 s late, longer than one 200 ms read
+        # of a reader that honors an abort
+        if line == '$X' and os.path.exists(T + '/port.slowx'):
+            time.sleep(0.5)
+        # port.stale: one $X answered with a welcome and an ok after its
+        # own, lines a reader that stops at the first ok leaves unread
+        if line == '$X' and os.path.exists(T + '/port.stale'):
+            os.unlink(T + '/port.stale')
+            c.sendall(b"ok\r\nGrbl 1.1h ['$' for help]\r\nok\r\n")
+            continue
+        # port.g92err: G92.1 refused
+        if line == 'G92.1' and os.path.exists(T + '/port.g92err'):
+            open(T + '/port.g92refused', 'a').write('1\n')
+            c.sendall(b'error:9\r\n')
+            continue
+        # port.m3err: an M3 or M4 refused, nothing lit
+        if line[:2] in ('M3', 'M4') and os.path.exists(T + '/port.m3err'):
+            c.sendall(b'error:9\r\n')
+            continue
         if line == 'M102':
             put(T + '/at_m102.json', urllib.request.urlopen(URL + '/settings', timeout=5).read().decode())
         if not lit and line[:2] in ('M3', 'M4'):
@@ -1078,19 +1261,37 @@ threading.Thread(target=reporter, daemon=True).start()
 threading.Thread(target=listen, args=(socket.AF_INET6, '::1'), daemon=True).start()
 listen(socket.AF_INET, '127.0.0.1')
 EOF
+# The hall stand-in follows the lens steps. Armed by an empty
+# $T/hall.stick, it sticks at the first step that finds the lens
+# reference's marker standing (a hunt has passed): the lens jammed, the
+# sensor clear, every step counted in $T/hall.count, until a step finds
+# the marker gone. Armed by a count N in it, it sticks at the next step
+# for N steps.
 cat > "$T/hall.py" <<'EOF'
 import os, sys
-sysfs = sys.argv[1]
+sysfs, T = sys.argv[1], sys.argv[2]
 fd = os.open(os.path.join(sysfs, 'cnc/z_step'), os.O_RDWR)
-k = 0
+k, stuck, n = 0, False, 0
 def hall():
     p = os.path.join(sysfs, 'head/hall_sensor')
-    open(p + '.new', 'w').write('0\n' if k >= 0 else '1\n')
+    open(p + '.new', 'w').write('0\n' if k >= 0 and not stuck else '1\n')
     os.replace(p + '.new', p)
 hall()
 while True:
     for b in os.read(fd, 64):
-        k += 1 if b == ord('1') else -1
+        marker = os.path.exists(T + '/run/lens.home')
+        arm = open(T + '/hall.stick').read().strip() if os.path.exists(T + '/hall.stick') else None
+        if not stuck and arm is not None and (arm or marker):
+            os.unlink(T + '/hall.stick')
+            stuck, limit, n = True, int(arm or 0), 0
+        elif stuck and (n >= limit if limit else not marker):
+            stuck = False
+        if stuck:
+            n += 1
+            open(T + '/hall.count.new', 'w').write('%d\n' % n)
+            os.replace(T + '/hall.count.new', T + '/hall.count')
+        else:
+            k += 1 if b == ord('1') else -1
     hall()
 EOF
 OLD=$(ctl_pid)
@@ -1100,10 +1301,9 @@ printf '#!/bin/sh\nexec python3 "%s/burnctl.py" "%s" "%s" "%s" %s\n' "$T" "$T" "
 for a in head/z_current head/z_mode head/z_enable cnc/motor_lock; do : > "$SYS/$a"; done
 echo 0 > "$SYS/cnc/laser_on_sampled"
 mkfifo "$SYS/cnc/z_step"
-python3 "$T/hall.py" "$SYS" &
+python3 "$T/hall.py" "$SYS" "$T" &
 HALL=$!
 until_ok 25 test -s "$SYS/head/hall_sensor" || fatal "the hall sensor's stand-in did not start"
-LENS_SYS=$SYS
 cp "$T/focus.json" "$REC"
 start_daemon
 up || bad "no controller on the Focus record"
@@ -1222,12 +1422,29 @@ expect 'True|True' "$(run '"%s|%s" % (bool(d.get("aborted_at")), "lens reference
 up && ok "the controller comes back" || bad "no controller after the check"
 expect $((SWEPT + 1)) "$(grep -c 'lens reference before the controller: ON EDGE' "$T/out")" \
     "the lens was swept onto its edge again before it"
+# A lens that jams after the probe's hunt: the hall stand-in sticks clear
+# at the reference's first step, so the reference's second leg steps its
+# bound, 25 full steps, and ends the check; one step more is the first
+# leg's, which found it stuck. The sweep before the controller finds the
+# marker gone and the stand-in following again.
+rm -f "$T/hall.count"
+: > "$T/hall.stick"
+OLD=$(ctl_pid)
+check motion
+expect 'True|26' "$(run 'str("bound of" in (d["dark"]["error"] or ""))')|$(cat "$T/hall.count" 2>/dev/null)" \
+    "a lens jammed after the hunt ends the check at the reference's bound, 26 steps in all ($(run 'd["dark"]["error"]'))"
+up && ok "the controller comes back" || bad "no controller after the check"
+rm -f "$T/hall.stick"
 # Run whole, the check asks for the head at its home before anything of
 # the jogs (the controller is unhomed and checks no travel limit), then
 # reaches the crash watch's part, which it borrows for the jogs; a host
 # has no i2c bus, so the borrow is refused, and the check hands the
-# machine back from its loopback posture.
+# machine back from its loopback posture. The controller's $X answer
+# carries a welcome and an ok after its own (port.stale), which the
+# check's reader leaves unread: the burn after this check reads them, or
+# not.
 OLD=$(ctl_pid)
+: > "$T/port.stale"
 check motion "answer:home=The head is home"
 expect 'home|choice' "$(run '"|".join([d["prompts"][0]["id"], d["prompts"][0]["kind"]]) if d["prompts"] else ""')" \
     "the check asks for the head at its home first"
@@ -1241,6 +1458,63 @@ wait $SWING 2>/dev/null
 rm -rf "$T/iio/iio:device0" "$T/accel"
 rm -f "$SYS/cnc/x_mode" "$SYS/cnc/x_decay" "$SYS/cnc/step_freq" "$SYS/cnc/streaming" "$SYS/cnc/run" \
       "$SYS/pic/x_step_current"
+
+echo "== a burn ended in its stream, after a session that left lines unread"
+# A Grbl session reads its own connection's lines alone. The burn ends in
+# its stream when the controller refuses its first M3 (port.m3err: nothing
+# lit), and clears its G92 origin on a fresh connection, where G92.1 is
+# refused (port.g92err): the refusal is read and said. A reader still
+# holding the welcome and the ok the Motion check above left unread would
+# take the $X's ok as the G92.1's.
+[ ! -e "$T/port.stale" ] && ok "the Motion check took the \$X answer with its extra lines" || bad "the Motion check sent no \$X"
+: > "$T/port.m3err"
+: > "$T/port.g92err"
+OLD=$(ctl_pid)
+check laser.floor answer:gantry-stops=Yes "answer:home=The head is home" answer:scrap=Continue "answer:thickness=$IN" \
+    answer:floor-arm=Continue
+# the session's exit (the G92's clearing) can follow the run's end; it
+# hands the machine back from the loopback posture at its end
+handed_back() { mode; [ "$(jget "$T/mode.json" '"%s|%s" % (d["controller"], json.dumps(d["local"]))')" = 'running|false' ]; }
+until_ok 150 handed_back && ok "the machine is handed back" || bad "the burn did not hand the machine back: $(cat "$T/mode.json")"
+rm -f "$T/port.m3err" "$T/port.g92err"
+dark
+expect 'None|True' "$(jget "$T/dark.json" '"%s|%s" % (d.get("result"), any("G92 origin could not be cleared" in l for l in d.get("log") or []))')" \
+    "the burn ended in its stream says its G92 origin was not cleared ($(run 'd["dark"]["error"]'))"
+
+echo "== a burn the operator aborts, its G92 refused"
+# The operator aborts the burn while the controller holds its first M3
+# unanswered (port.hold: nothing lit). The session's exit clears the G92
+# origin on a fresh connection with the abort standing, where $X is
+# answered 0.5 s late (port.slowx) and G92.1 is refused (port.g92err):
+# $X's answer is waited for whatever the abort, then G92.1 goes out and
+# its refusal is read and said.
+: > "$T/port.hold"
+: > "$T/port.g92err"
+: > "$T/port.slowx"
+rm -f "$T/port.g92refused"
+OLD=$(ctl_pid)
+check laser.floor answer:gantry-stops=Yes "answer:home=The head is home" answer:scrap=Continue "answer:thickness=$IN" \
+    answer:floor-arm=Continue "abortat:the button lights at the arm: "
+until_ok 150 handed_back && ok "the machine is handed back" || bad "the aborted burn did not hand the machine back: $(cat "$T/mode.json")"
+rm -f "$T/port.hold" "$T/port.g92err" "$T/port.slowx"
+dark
+expect 'True|True|1' "$(run 'str(bool(d.get("aborted_at")))')|$(jget "$T/dark.json" 'str(any("G92 origin could not be cleared" in l for l in d.get("log") or []))')|$(grep -c . "$T/port.g92refused" 2>/dev/null)" \
+    "the aborted burn sends G92.1 after the late \$X answer and says its refusal ($(run 'd["dark"]["error"]'))"
+
+echo "== a burn whose lens jams after the hunt"
+# The burn's own lens reference on the lens that jams (the hall stand-in
+# sticks at the reference's first step, for 26 steps; the controller's
+# stop has dropped the marker): its second leg steps the reference's
+# bound, 25 full steps, one more the first leg's. A longer bound would
+# step past the jam and find the edge.
+rm -f "$T/hall.count"
+echo 26 > "$T/hall.stick"
+OLD=$(ctl_pid)
+check laser.floor answer:gantry-stops=Yes
+expect 'True|26' "$(run 'str("bound of" in (d["dark"]["error"] or ""))')|$(cat "$T/hall.count" 2>/dev/null)" \
+    "a burn's lens reference on a jammed lens ends at the reference's bound, 26 steps in all ($(run 'd["dark"]["error"]'))"
+up && ok "the controller comes back" || bad "no controller after the burn"
+rm -f "$T/hall.stick"
 
 echo "== the Lens travel check, the pulse engine busy at its end"
 # On a host the finder cannot borrow the head accelerometer (no i2c bus):
@@ -1302,7 +1576,6 @@ HALL=
 rm -f "$SYS/cnc/z_step" "$SYS/head/hall_sensor" "$SYS/head/z_current" "$SYS/head/z_mode" "$SYS/head/z_enable" \
       "$SYS/cnc/motor_lock" "$SYS/cnc/laser_on_sampled" "$T/run/grbl.settings" "$T/run/grbl.state" "$T/run/lens.home"
 mv "$T/bin/grbl.sh" "$T/bin/grbl"
-LENS_SYS=$T/no-head
 at_rest
 cp "$T/conf.before" "$CONF"
 cp "$T/seed.json" "$REC"
@@ -1313,10 +1586,10 @@ echo "== the daemon's stop during a check's lens rehome"
 # A check's exit puts the lens back on its edge, after an abort too; the
 # daemon's stop ends that rehome between two steps, before its bound on
 # the check's thread, with the lens motor back at its hold current. The
-# lens stand-in's sensor is stuck clear, so the rehome would step its
-# 200-step bound; its steps go to a pipe a reader counts.
-STUCK=$T/stuck
-mkdir -p "$STUCK/head" "$STUCK/cnc"
+# lens stand-in's sensor is stuck clear, so the check's own reference
+# steps its bound and fails, and the rehome would step its 200-step
+# bound; the steps go to a pipe a reader counts, from the check's exit.
+STUCK=$SYS
 echo 1 > "$STUCK/head/hall_sensor"
 for a in head/z_enable head/z_current head/z_mode; do : > "$STUCK/$a"; done
 mkfifo "$STUCK/cnc/z_step"
@@ -1330,13 +1603,12 @@ while True:
 STEPPER=$!
 OLD=$(ctl_pid)
 stop_daemon
-LENS_SYS=$STUCK
 start_daemon
 up || bad "no controller with the stuck lens sensor"
-B0=$(cat "$T/steps")
 expect 200 "$(post /wiz/lens.travel/start "$TOKEN")" "POST /wiz/lens.travel/start is 200"
 ending() { dark && [ "$(jget "$T/dark.json" 'json.dumps(bool(d.get("running")) and bool(d.get("error")))')" = true ]; }
 until_ok 100 ending || bad "the check never reached its exit: $(cat "$T/dark.json")"
+B0=$(cat "$T/steps")
 sleep 0.3
 stop_daemon
 N=$(( $(cat "$T/steps") - B0 ))
@@ -1346,8 +1618,8 @@ expect 1 "$(cat "$STUCK/head/z_current")" "and the lens motor is back at its hol
 kill $STEPPER
 wait $STEPPER 2>/dev/null
 STEPPER=
-rm -rf "$STUCK" "$T/steps"
-LENS_SYS=$T/no-head
+rm -f "$STUCK/head/hall_sensor" "$STUCK/head/z_enable" "$STUCK/head/z_current" "$STUCK/head/z_mode" \
+      "$STUCK/cnc/z_step" "$T/steps"
 start_daemon
 up || bad "no controller on the seeded record"
 

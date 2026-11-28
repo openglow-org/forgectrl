@@ -129,18 +129,10 @@ static size_t shot_len[2];
 
 /* ------------------------------------------------------------- sysfs */
 
-/* The sysfs tree, or the test hook GF_SYSFS_ROOT in a host-test run
- * (testhook.h). */
-static const char *sysfs_root(void)
-{
-    const char *r = ff_test_hook("GF_SYSFS_ROOT");
-    return r ? r : "/sys/glowforge";
-}
-
 static long rd_long(const char *attr, long fallback)
 {
     char path[192], text[32];
-    snprintf(path, sizeof(path), "%s/%s", sysfs_root(), attr);
+    snprintf(path, sizeof(path), "%s%s", ff_sysfs_root(), attr);
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0)
         return fallback;
@@ -149,13 +141,18 @@ static long rd_long(const char *attr, long fallback)
     if (n <= 0)
         return fallback;
     text[n] = '\0';
-    return strtol(text, NULL, 10);
+    /* A word that is no number is no reading: the fallback, never 0. */
+    char *end;
+    long v = strtol(text, &end, 10);
+    if (end == text)
+        return fallback;
+    return v;
 }
 
 static int wr_attr(const char *attr, const char *val)
 {
     char path[192];
-    snprintf(path, sizeof(path), "%s/%s", sysfs_root(), attr);
+    snprintf(path, sizeof(path), "%s%s", ff_sysfs_root(), attr);
     int fd = open(path, O_WRONLY | O_CLOEXEC);
     if (fd < 0)
         return -1;
@@ -428,20 +425,28 @@ static double gate_value(const char *key)
 
 /* ------------------------------------------------------- the switches */
 
-struct bitwait { unsigned bit; int want; };
+struct bitwait { unsigned bit; int want; int unread; };
 
+/* A failed read ends the wait as unreadable: the word of zeros it would
+ * give would satisfy every wait toward 0 (the lid open, the button
+ * released, the interlock closed). */
 static int bit_is(void *ctx)
 {
     struct bitwait *w = ctx;
-    unsigned long bits = machine_switch_bits();
+    unsigned long bits;
+    if (machine_switch_read(&bits) != 0) {
+        w->unread = 1;
+        return 1;
+    }
     return ((bits >> w->bit) & 1u) == (unsigned)w->want;
 }
 
 /* Ask for an edge on `bit` toward `want`: 0 when seen, -1 aborted, -2
- * not seen within timeout_s, which the caller names. */
+ * not seen within timeout_s, which the caller names, -3 the switches
+ * could not be read. */
 static int edge(const char *pid, const char *text, unsigned bit, int want, int timeout_s)
 {
-    struct bitwait w = { bit, want };
+    struct bitwait w = { bit, want, 0 };
     /* A wait for the lid to close is the machine asking for attention:
      * the button blinks amber until the lid answers. */
     int lid = bit == 3 && want == 1;
@@ -453,24 +458,30 @@ static int edge(const char *pid, const char *text, unsigned bit, int want, int t
     if (lid)
         wiz_led_attention(0);
     wait_close();
+    if (rc == 0 && w.unread) {
+        wlog("%s: the switches could not be read", pid);
+        return -3;
+    }
     if (rc == 0)
         wlog("%s: seen", pid);
     return rc;
 }
 
 /* The lid closed for a step that needs it closed: 0 when it is, at once
- * or after the wait, -1 aborted, -2 nobody closed it. A wait that runs
- * out ends the step with its reason, once, as a question does (an abort
- * names itself at the run's end). */
+ * or after the wait, -1 aborted, -2 nobody closed it, -3 the switches
+ * could not be read. A wait that runs out or cannot read the switches ends
+ * the step with its reason (wizcalc_lid_wait_reason), once, as a question
+ * does (an abort names itself at the run's end). */
 static int lid_closed_wait(const char *text)
 {
     if (machine_lid_closed())
         return 0;
     int rc = edge("lid-close", text, 3, 1, PROMPT_TIMEOUT_S);
-    if (rc == -2) {
+    char why[96];
+    if (rc == -2)
         wlog("lid-close: not seen within %d s", PROMPT_TIMEOUT_S);
-        finish_err("the lid was not closed within %d min", (PROMPT_TIMEOUT_S + 59) / 60);
-    }
+    if (wizcalc_lid_wait_reason(rc, PROMPT_TIMEOUT_S, why, sizeof(why)))
+        finish_err("%s", why);
     return rc;
 }
 
@@ -563,21 +574,22 @@ static void switches_check(void)
     char model[24] = "";
     setup_machine_str("model", model, sizeof(model));
     int pro = !strcmp(model, "pro");
+    int rc = 0;
     unsigned long bits = machine_switch_bits();
     wlog("switches at start: 0x%02lx", bits);
     progress(5);
 
     if (!((bits >> 3) & 1u)) {
-        if (edge("lid-close-first", "Close the lid to begin.", 3, 1, PROMPT_TIMEOUT_S) != 0)
+        if ((rc = edge("lid-close-first", "Close the lid to begin.", 3, 1, PROMPT_TIMEOUT_S)) != 0)
             goto fail;
     }
     int hv_closed = (int)((machine_switch_bits() >> 4) & 1u);
-    if (edge("lid-open", "Open the lid.", 3, 0, PROMPT_TIMEOUT_S) != 0)
+    if ((rc = edge("lid-open", "Open the lid.", 3, 0, PROMPT_TIMEOUT_S)) != 0)
         goto fail;
     msleep(300);
     int hv_open = (int)((machine_switch_bits() >> 4) & 1u);
     progress(25);
-    if (edge("lid-close", "Close the lid.", 3, 1, PROMPT_TIMEOUT_S) != 0)
+    if ((rc = edge("lid-close", "Close the lid.", 3, 1, PROMPT_TIMEOUT_S)) != 0)
         goto fail;
     msleep(300);
     int hv_closed2 = (int)((machine_switch_bits() >> 4) & 1u);
@@ -591,22 +603,28 @@ static void switches_check(void)
          hv_follows ? "" : " (did not follow the lid)");
     progress(45);
 
-    if (edge("button-press", "Press the button once.", 2, 1, PROMPT_TIMEOUT_S) != 0)
+    if ((rc = edge("button-press", "Press the button once.", 2, 1, PROMPT_TIMEOUT_S)) != 0)
         goto fail;
-    if (edge("button-release", "Release the button.", 2, 0, 30) != 0)
+    if ((rc = edge("button-release", "Release the button.", 2, 0, 30)) != 0)
         goto fail;
     json_object_set_new(r, "button", json_true());
     progress(65);
 
     if (pro) {
-        if (edge("interlock-open", "Open the interlock loop (unplug the interlock connector).",
-                 5, 1, PROMPT_TIMEOUT_S) != 0)
+        if ((rc = edge("interlock-open", "Open the interlock loop (unplug the interlock connector).",
+                       5, 1, PROMPT_TIMEOUT_S)) != 0)
             goto fail;
-        if (edge("interlock-close", "Close the interlock loop again.", 5, 0, PROMPT_TIMEOUT_S) != 0)
+        if ((rc = edge("interlock-close", "Close the interlock loop again.", 5, 0, PROMPT_TIMEOUT_S)) != 0)
             goto fail;
         json_object_set_new(r, "interlock", json_string("tested"));
     } else {
-        int satisfied = !((machine_switch_bits() >> 5) & 1u);
+        /* One read, where a word of zeros means satisfied: a failed read
+         * is no judgment. */
+        if (machine_switch_read(&bits) != 0) {
+            rc = -3;
+            goto fail;
+        }
+        int satisfied = !((bits >> 5) & 1u);
         json_object_set_new(r, "interlock", json_string(satisfied ? "satisfied" : "open"));
         if (!satisfied) {
             finish_err("the interlock loop reads open on a machine without a connector");
@@ -629,7 +647,9 @@ static void switches_check(void)
     json_decref(r);
     return;
 fail:
-    if (!aborted())
+    if (rc == -3)
+        finish_err("the switches could not be read");
+    else if (!aborted())
         finish_err("the switch did not change within the time allowed");
     json_decref(r);
 }
@@ -641,8 +661,10 @@ static void run_sensors(void)
     const int secs = 10, hz = 2;
     int n = secs * hz;
     double down = 0, up = 0, chassis = 0, soc = 0;
+    /* -1 until a reading is taken: a sensor that never answered in the
+     * whole window stays -1, and the judge names it. */
     long ir_max[4] = { -1, -1, -1, -1 };
-    long hv_max = 0;
+    long hv_max = -1;
     double ex_sum = 0, in_sum = 0;
     int have_temp = 0;
     /* The crash watch's part, borrowed (accel.h): not while a job's watch
@@ -669,7 +691,7 @@ static void run_sensors(void)
             if (v > ir_max[k])
                 ir_max[k] = v;
         }
-        long hv = rd_long("pic/hv_current", 0);
+        long hv = rd_long("pic/hv_current", -1);
         if (hv > hv_max)
             hv_max = hv;
         ex_sum += airflow_rpm(rd_long("thermal/tach_exhaust", 0), 1e9, 2);
@@ -709,6 +731,7 @@ static void run_sensors(void)
     json_object_set_new(r, "accel_events", json_integer(s.accel_events));
     json_object_set_new(r, "accel_watched", json_boolean(acc.watched));
     json_object_set_new(r, "laser_pgood", json_integer(s.pgood > 0 ? 1 : 0));
+    json_object_set_new(r, "laser_pgood_sampled", json_integer(s.pgood));
     json_object_set_new(r, "hv_current_max", json_integer(hv_max));
     json_object_set_new(r, "exhaust_rpm_idle", json_real(round(ex_sum / n)));
     json_object_set_new(r, "intake_rpm_idle", json_real(round(in_sum / n)));
@@ -716,6 +739,11 @@ static void run_sensors(void)
     wlog("coolant %.1f/%.1f C, chassis %.1f, SoC %.1f, IR max %ld/%ld/%ld/%ld, pgood %ld, HV %ld",
          s.down_c, s.up_c, s.chassis_c, s.soc_c, ir_max[0], ir_max[1], ir_max[2], ir_max[3],
          s.pgood, hv_max);
+    /* The accelerometer criterion holds only for a part watched the whole
+     * window: one a job's window took, or one the bus never gave, judged
+     * nothing, and the check says so. */
+    if (!acc.watched)
+        wlog("accelerometer not watched: no event was looked for");
     if (bad) {
         finish_err("%s", why);
         json_decref(r);
@@ -1049,9 +1077,11 @@ out:
 /* ------------------------------------------- the cooling diagnostics */
 
 /* Run one of diag.c's tools to its end; the parsed result object, or
- * NULL after an abort. expect_s is the typical run time for the
- * progress estimate. */
-static json_t *run_diag(const char *tool, int expect_s, int pct_from, int pct_to)
+ * NULL after an abort or past limit_s. expect_s is the typical run time
+ * for the progress estimate. The wait is bounded either way
+ * (wizcalc_diag_give_up): a status that stopped answering cannot hold the
+ * lease. */
+static json_t *run_diag(const char *tool, int expect_s, int limit_s, int pct_from, int pct_to)
 {
     char why[128];
     int rc = diag_start(tool, why, sizeof(why));
@@ -1061,11 +1091,20 @@ static json_t *run_diag(const char *tool, int expect_s, int pct_from, int pct_to
         return NULL;
     }
     char buf[2048];
-    double t0 = wall_s();
+    double t0 = wall_s(), abort_at = -1.0;
     for (;;) {
         msleep(1000);
-        if (aborted())
+        double now = wall_s() - t0;
+        if (aborted() && abort_at < 0.0)
+            abort_at = now;
+        if (abort_at >= 0.0 || now > limit_s)
             diag_abort();
+        int give_up = wizcalc_diag_give_up(now, limit_s, abort_at);
+        if (give_up) {
+            if (give_up == 2)
+                finish_err("the diagnostic did not end within %d s", limit_s);
+            return NULL;
+        }
         if (diag_status_json(buf, sizeof(buf)) < 0)
             continue;
         json_t *st = json_loads(buf, 0, NULL);
@@ -1095,7 +1134,9 @@ static json_t *run_diag(const char *tool, int expect_s, int pct_from, int pct_to
 static void run_cooling_aa(void)
 {
     phase("the air-assist offset: settling the loop");
-    json_t *res = run_diag("aa-offset-calibrate", 360, 2, 95);
+    /* The bound: the tool's 420 s settle, its six 10 s edges, and its
+     * stop and take, with room to spare. */
+    json_t *res = run_diag("aa-offset-calibrate", 360, 600, 2, 95);
     if (!res)
         return;
     const char *err = json_string_value(json_object_get(res, "error"));
@@ -1126,9 +1167,15 @@ static void run_cooling_aa(void)
 
 /* ---------------------------------------------------------- the motion */
 
+/* What grbl_expect has read and not yet taken: one connection's, emptied
+ * at each connect, so no line of an earlier session answers this one. */
+static char rx[512];
+static size_t rxn;
+
 /* The Grbl socket in loopback posture: one line, its answer. */
 static int grbl_connect(void)
 {
+    rxn = 0;
     int fd = socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd >= 0) {
         struct sockaddr_in6 sa = { .sin6_family = AF_INET6, .sin6_port = htons(23),
@@ -1150,11 +1197,13 @@ static int grbl_connect(void)
 }
 
 /* Read lines until one starts with `until` (or "error"/"ALARM"), at most
- * timeout_s. The line is left in out. 0 seen, -1 error or timeout. */
-static int grbl_expect(int fd, const char *until, char *out, size_t olen, int timeout_s)
+ * timeout_s. The line is left in out. 0 seen, -1 error or timeout. Every
+ * line already read is taken before an abort is honored, and an abort is
+ * honored only when nothing arrives; with abortable 0 the timeout alone
+ * bounds it (the cleanup an abort calls for). */
+static int grbl_expect_ab(int fd, const char *until, char *out, size_t olen, int timeout_s,
+                          int abortable)
 {
-    static char rx[512];
-    static size_t rxn;
     double deadline = wall_s() + timeout_s;
     while (wall_s() < deadline) {
         char *nl;
@@ -1189,11 +1238,17 @@ static int grbl_expect(int fd, const char *until, char *out, size_t olen, int ti
             rx[rxn] = '\0';
             if (rxn == sizeof(rx) - 1)
                 rxn = 0;
+            continue;
         }
-        if (aborted())
+        if (abortable && aborted())
             return -1;
     }
     return -1;
+}
+
+static int grbl_expect(int fd, const char *until, char *out, size_t olen, int timeout_s)
+{
+    return grbl_expect_ab(fd, until, out, olen, timeout_s, 1);
 }
 
 static int grbl_send(int fd, const char *line)
@@ -1323,7 +1378,7 @@ static int grbl_wait_idle(int fd, int timeout_s, accstat_t *st)
 static int kernel_idle(void)
 {
     char path[192], text[32];
-    snprintf(path, sizeof(path), "%s/cnc/state", sysfs_root());
+    snprintf(path, sizeof(path), "%scnc/state", ff_sysfs_root());
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0)
         return -1;
@@ -1339,7 +1394,7 @@ static int kernel_idle(void)
 static int kernel_state_is(const char *word)
 {
     char path[192], text[32];
-    snprintf(path, sizeof(path), "%s/cnc/state", sysfs_root());
+    snprintf(path, sizeof(path), "%scnc/state", ff_sysfs_root());
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0)
         return 0;
@@ -1375,11 +1430,16 @@ static int kernel_wait_idle(double timeout_s, accstat_t *st)
 /* The lens hall reference, as the factory's Z homing does it: step
  * away until the hall reads home, then toward the bed until it does
  * not, five passes; the passes must agree. Direct z_step pulses with
- * the controller stopped. */
-static int z_step_until(int at_home, int *count)
+ * the controller stopped, each leg at most `bound` full steps: the lens
+ * reference's own (LENSHOME_MAX_SWEEP_STEPS, the whole travel plus its
+ * slack) for the Motion check and the live session, and
+ * LENS_TRAVEL_REF_STEPS for the Lens travel check, which measures the
+ * window and so takes a bound that covers any head. */
+#define LENS_TRAVEL_REF_STEPS 200
+static int z_step_until(int at_home, int *count, int bound)
 {
     *count = 0;
-    for (int i = 0; i < 200; i++) {
+    for (int i = 0; i < bound; i++) {
         long h = rd_long("head/hall_sensor", -1);
         if (h < 0)
             return -1;
@@ -1389,14 +1449,14 @@ static int z_step_until(int at_home, int *count)
         if (wr_attr("cnc/z_step", at_home ? "1" : "0") != 0)
             return -1;
         (*count)++;
-        msleep(180);
+        usleep(lenshome_step_delay_us());   /* the lens cadence, lenshome.h */
         if (aborted())
             return -1;
     }
     return -2;
 }
 
-static int z_reference(json_t *r, int npass)
+static int z_reference(json_t *r, int npass, int bound)
 {
     wr_attr("head/z_current", "0");     /* high */
     wr_attr("head/z_mode", "0");        /* full step */
@@ -1407,14 +1467,14 @@ static int z_reference(json_t *r, int npass)
         npass = 1;
     if (npass > 5)
         npass = 5;
-    if ((rc = z_step_until(0, &c)) != 0 || (rc = z_step_until(1, &c)) != 0)
+    if ((rc = z_step_until(0, &c, bound)) != 0 || (rc = z_step_until(1, &c, bound)) != 0)
         goto done;
     for (int p = 0; p < npass; p++) {
         phase("the lens finds its reference on the hall sensor: pass %d of %d", p + 1, npass);
-        if ((rc = z_step_until(0, &c)) != 0)
+        if ((rc = z_step_until(0, &c, bound)) != 0)
             goto done;
         pos -= c * 2;
-        if ((rc = z_step_until(1, &c)) != 0)
+        if ((rc = z_step_until(1, &c, bound)) != 0)
             goto done;
         pos += c * 2;
         passes[p] = pos;
@@ -1470,16 +1530,18 @@ static void run_motion(void)
     if (aborted())
         goto out;
     phase("the lens hall reference");
-    rc = z_reference(r, 5);
+    rc = z_reference(r, 5, LENSHOME_MAX_SWEEP_STEPS);
     if (rc != 0) {
         /* The probe's hunt left the lens on its edge and the marker
          * saying so; passes that ended early leave it anywhere. The
          * marker goes, and the supervisor sweeps the lens again before
          * the next controller. */
         lenshome_clear();
-        finish_err(rc == -2 ? "the lens never reached the hall sensor in 200 steps"
-                   : rc == -3 ? "the lens reference passes disagree"
-                              : "the lens reference could not run");
+        if (rc == -2)
+            finish_err("the lens never reached the hall sensor in its bound of %d steps",
+                       LENSHOME_MAX_SWEEP_STEPS);
+        else
+            finish_err(rc == -3 ? "the lens reference passes disagree" : "the lens reference could not run");
         goto out;
     }
     json_object_set_new(r, "z_referenced", json_true());
@@ -1651,7 +1713,7 @@ static int shot(cam_id_t cam, const char *name)
     uint8_t *jpeg = NULL;
     size_t len = 0;
     char err[128] = "";
-    const char *stub = getenv("FORGECTRL_WIZ_SHOTS");
+    const char *stub = ff_test_hook("FORGECTRL_WIZ_SHOTS");
     if (stub && *stub ? stub_shot(stub, name, &jpeg, &len, err, sizeof(err)) != 0
                       : cam_snapshot(cam, 0, 80, -1, 0, &jpeg, &len, err, sizeof(err)) != 0) {
         wlog("%s snapshot: %s", name, err);
@@ -1685,11 +1747,12 @@ static void run_lens_travel(void)
     }
     stopped = 1;
     phase("the lens finds its reference on the hall sensor");
-    int rc = z_reference(r, 2);
+    int rc = z_reference(r, 2, LENS_TRAVEL_REF_STEPS);
     if (rc != 0) {
-        finish_err(rc == -2 ? "the lens never reached the hall sensor in 200 steps"
-                   : rc == -3 ? "the lens reference passes disagree"
-                              : "the lens reference could not run");
+        if (rc == -2)
+            finish_err("the lens never reached the hall sensor in %d steps", LENS_TRAVEL_REF_STEPS);
+        else
+            finish_err(rc == -3 ? "the lens reference passes disagree" : "the lens reference could not run");
         goto out;
     }
     progress(30);
@@ -1828,6 +1891,23 @@ static int mode_is(void *ctx)
     return ok;
 }
 
+/* The switch back to GRBL, retried while it is refused (the kernel still
+ * busy with the cancel, say) for up to BACK_TO_GRBL_S (GF_GRBL_RETURN_S
+ * in a host test): 0 once it took, -1 with the last refusal in err. */
+#define BACK_TO_GRBL_S 60
+static int back_to_grbl(char *err, size_t elen)
+{
+    const char *h = ff_test_hook("GF_GRBL_RETURN_S");
+    double until = wall_s() + (h ? atof(h) : BACK_TO_GRBL_S);
+    for (;;) {
+        if (super_mode_switch("grbl", lease_owner, err, elen) == 0)
+            return 0;
+        if (wall_s() > until)
+            return -1;
+        msleep(1000);
+    }
+}
+
 static void run_cloud_header(void)
 {
     json_t *r = json_object();
@@ -1859,7 +1939,9 @@ static void run_cloud_header(void)
     posture = 1;
     phase("starting the cloud client");
     led_release();                  /* the cloud client drives the button */
-    if (super_mode_switch("cloud", lease_owner, err, sizeof(err)) != 0) {
+    /* Transient: a daemon that starts again during the step comes back
+     * in the stored mode, not in the step's cloud mode. */
+    if (super_mode_switch_ex("cloud", lease_owner, 0, err, sizeof(err)) != 0) {
         finish_err("cannot start cloud mode: %s", err);
         goto out;
     }
@@ -1938,16 +2020,19 @@ static void run_cloud_header(void)
     for (int i = 0; i < 30 && !aborted(); i++)
         msleep(100);
     phase("back to GRBL mode");
-    super_mode_switch("grbl", lease_owner, err, sizeof(err));
     in_cloud = 0;
+    if (back_to_grbl(err, sizeof(err)) != 0) {
+        finish_err("could not return to GRBL mode: %s", err);
+        goto out;
+    }
     super_set_local(0);
     posture = 0;
     progress(100);
     finish_ok(1, r, NULL);
 out:
     unlink(CAPTURE_MARKER);
-    if (in_cloud)
-        super_mode_switch("grbl", lease_owner, err, sizeof(err));
+    if (in_cloud && back_to_grbl(err, sizeof(err)) != 0)
+        wlog("could not return to GRBL mode: %s", err);
     if (posture)
         super_set_local(0);
     json_decref(r);
@@ -2628,5 +2713,9 @@ int wiz_grbl_expect(int fd, const char *until, char *out, size_t olen, int timeo
 {
     return grbl_expect(fd, until, out, olen, timeout_s);
 }
+int wiz_grbl_expect_unaborted(int fd, const char *until, char *out, size_t olen, int timeout_s)
+{
+    return grbl_expect_ab(fd, until, out, olen, timeout_s, 0);
+}
 int wiz_grbl_wait_idle(int fd, int timeout_s) { return grbl_wait_idle(fd, timeout_s, NULL); }
-int wiz_z_reference(json_t *r, int passes) { return z_reference(r, passes); }
+int wiz_z_reference(json_t *r, int passes) { return z_reference(r, passes, LENSHOME_MAX_SWEEP_STEPS); }

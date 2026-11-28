@@ -30,6 +30,8 @@
  */
 #define _GNU_SOURCE
 #include "liveness.h"
+#include "paths.h"
+#include "switchdev.h"
 #include "testhook.h"
 
 #include <errno.h>
@@ -47,7 +49,6 @@
  * 5 = remote interlock (bit SET = open). Same senses as the
  * controller's switch map. The probe moves the gantry, so it must
  * never run with an opening the operator could reach into. */
-#define SWITCH_DEV       "/dev/input/event0"
 #define SW_BIT_DOORS     3
 #define SW_BIT_INTERLOCK 5
 
@@ -59,18 +60,6 @@ static const char *switch_dev(void)
 {
     const char *d = ff_test_hook("GF_SWITCH_DEV");
     return d ? d : SWITCH_DEV;
-}
-
-/* And the sysfs tree: the test hook GF_SYSFS_ROOT moves it in a
- * host-test run, as status.c reads it (it ends with '/'); else GF_SYSFS
- * stands. */
-#ifndef GF_SYSFS
-#define GF_SYSFS "/sys/glowforge/"
-#endif
-static const char *sysfs_root(void)
-{
-    const char *r = ff_test_hook("GF_SYSFS_ROOT");
-    return r ? r : GF_SYSFS;
 }
 
 int liveness_enclosure_classify(unsigned sw, char *why, size_t wlen)
@@ -126,7 +115,7 @@ int liveness_enclosure(char *why, size_t wlen)
         ok = wf[0] == '/' && switch_word_file(wf, &word) == 0;
     } else {
         uint8_t sw[2] = { 0 };
-        int fd = open(switch_dev(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        int fd = switch_dev_open(switch_dev());     /* the switches' name, or none (switchdev.h) */
         ok = fd >= 0 && ioctl(fd, EVIOCGSW(sizeof(sw)), sw) >= 0;
         if (fd >= 0)
             close(fd);
@@ -169,7 +158,7 @@ int liveness_enclosure(char *why, size_t wlen)
 static int wr_attr(const char *attr, const char *val)
 {
     char path[96];
-    snprintf(path, sizeof(path), "%s%s", sysfs_root(), attr);
+    snprintf(path, sizeof(path), "%s%s", ff_sysfs_root(), attr);
     int fd = open(path, O_WRONLY | O_CLOEXEC);
     if (fd < 0)
         return -1;
@@ -193,7 +182,7 @@ static int setup_wr(const char *attr, const char *val, char *detail, size_t dlen
 static int rd_attr(const char *attr, char *buf, size_t len)
 {
     char path[96];
-    snprintf(path, sizeof(path), "%s%s", sysfs_root(), attr);
+    snprintf(path, sizeof(path), "%s%s", ff_sysfs_root(), attr);
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0)
         return -1;
@@ -379,14 +368,21 @@ int liveness_probe(int pulse_fd, char *detail, size_t dlen, int (*stop)(void))
      * controlled deceleration), and the probe answers -5: the head stands
      * where the stop caught it. */
     long minx = 0, maxx = 0, miny = 0, maxy = 0;
-    int have = 0, opened = 0;
+    int have = 0, opened = 0, ended = 0;
     double deadline = wall_s() + 12.0;
     while (wall_s() < deadline) {
         if (!opened && liveness_enclosure(why, sizeof(why)) != 0) {
             opened = 1;
             wr_attr("cnc/stop", "1");
         }
-        if (opened) {
+        /* A stop that landed between the last look above and the run
+         * wrote its cnc/stop to an idle kernel, where it was lost: the
+         * caller's input is read again under the move, and stops it. */
+        if (!opened && !ended && stop && stop()) {
+            ended = 1;
+            wr_attr("cnc/stop", "1");
+        }
+        if (opened || ended) {
             if (rd_attr("cnc/state", st, sizeof(st)) == 0 && strcmp(st, "idle") == 0)
                 break;      /* the stop has ended the run */
             usleep(20000);
@@ -419,6 +415,10 @@ int liveness_probe(int pulse_fd, char *detail, size_t dlen, int (*stop)(void))
     if (opened) {
         snprintf(detail, dlen, "%s - the probe's move was stopped", why);
         return -5;
+    }
+    if (ended) {
+        snprintf(detail, dlen, "the probe was ended during its move");
+        return -7;
     }
 
     long p2px = maxx - minx, p2py = maxy - miny;

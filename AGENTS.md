@@ -39,7 +39,7 @@ warning is a failure.
   nothing else, with no `if:` other than `true` and no
   `continue-on-error:` other than `false` on the step or its job. The
   configure stops otherwise.
-- `python3 -B tools/check_ui_js.py build/ui`, with node on the PATH.
+- `python3 -B tools/check_ui_js.py --embed build/ui`, with node on the PATH.
 - `python3 -B tests/wizard_walk.py build/ui`, with Google Chrome at a
   usual path such as `/usr/bin/google-chrome`.
 - `sudo sh tests/fflog_e2e.sh build <rsyslog.conf>`, with rsyslogd and the
@@ -55,6 +55,7 @@ warning is a failure.
   a network namespace and runs the daemon as the user who invoked sudo).
   `host_setup.sh` also needs the Chrome above.
 - `python3 -B -m unittest -v tests/test_routes.py`.
+- `python3 -B -m unittest -v tests/senslog_read_test.py`.
 
 What each test proves is on the Test page of the site:
 <https://docs.forgefirm.org/developers/testing/>. The panel's dev-server

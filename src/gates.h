@@ -84,6 +84,19 @@ int gate_critical_refused(double temp_max_c, double critical_c);
 /* The TEC's hysteresis pair: off under on. */
 int gate_tec_refused(double on_c, double off_c);
 
+/* The settings route's seven checks between keys, on one set of values:
+ * resume under the ceiling, critical over it, the floor under the start
+ * gate and under the ceiling, the TEC's off under its on, and each fire
+ * alert under its critical. The first pair refused, in the route's
+ * words, or NULL when every pair holds. The route refuses with it; the
+ * cooling engine warns with it of overrides that break a pair. */
+typedef struct {
+    double temp_max, temp_resume, temp_critical, temp_min, temp_start;
+    double tec_on, tec_off;
+    double fire_q1_alert, fire_q1_critical, fire_q2_alert, fire_q2_critical;
+} gate_pairs_t;
+const char *gate_pairs_refused(const gate_pairs_t *v);
+
 /* Value source for the JSON helpers: the engine passes its resolved
  * tunables, the settings reply passes the file's values. */
 typedef double (*gate_value_fn)(const gate_setting_t *g, void *ctx);

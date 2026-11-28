@@ -31,6 +31,12 @@
 #define EXTPKG_OUT_MAX          (256 * 1024)
 #define EXTPKG_TIMEOUT_S        60
 
+/* The environment a child of the package routes (the extension host, the
+ * catalog's fetch) is started with: on a machine one of its own (PATH and
+ * LANG alone), never the daemon's; in a host-test run the daemon's, which
+ * the test's stand-ins read. */
+char *const *extpkg_child_env(void);
+
 /* Lowercase reverse-DNS, as the host installs them: 1 when id has the form. */
 int extpkg_id_ok(const char *id);
 

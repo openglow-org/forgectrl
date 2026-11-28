@@ -9,7 +9,8 @@
  * otherwise (no controller, /mode "waiting", the button amber). What is
  * provable on a host: the EV_SW word maps to the right verdict and the
  * right words for the operator, and every way the switch read can fail
- * (a missing device, a path that is not an input device) lands on
+ * (a missing device, a path that is not an input device, a device that
+ * reports another name, under which the probe moves nothing) lands on
  * "open", never on "closed". The switch word from a file, the host
  * start's seam GF_SWITCH_WORD_FILE, is read by an absolute path only:
  * the word the file holds classifies as the device's would, and a
@@ -34,17 +35,22 @@
  * with the setup written, the run started, and the hold current put back.
  */
 #define _GNU_SOURCE
+#include <sys/ioctl.h>      /* the real ioctl's declaration, before the stand-in's name */
+
 #define clock_gettime fake_clock_gettime
 #define usleep fake_usleep
+#define ioctl fake_ioctl
 
 #include <time.h>
 
 int fake_clock_gettime(clockid_t id, struct timespec *ts);
 int fake_usleep(unsigned us);
+int fake_ioctl(int fd, unsigned long req, ...);
 
 #include "../src/liveness.c"
 
 #include <fcntl.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -53,6 +59,34 @@ int fake_usleep(unsigned us);
 
 #undef clock_gettime
 #undef usleep
+#undef ioctl
+
+/* The switch device's stand-in, while a case sets dev_word >= 0: it
+ * reports the switches' name (another name once, when name_wrong_once is
+ * set) and that word. Otherwise every request is the real one. */
+static long dev_word = -1;
+static int name_wrong_once;
+
+int fake_ioctl(int fd, unsigned long req, ...)
+{
+    va_list ap;
+    va_start(ap, req);
+    void *arg = va_arg(ap, void *);
+    va_end(ap);
+    if (dev_word >= 0 && _IOC_TYPE(req) == 'E' && _IOC_DIR(req) == _IOC_READ) {
+        if (_IOC_NR(req) == _IOC_NR(EVIOCGNAME(0))) {
+            const char *name = name_wrong_once ? "gpio-keys" : "switches";
+            name_wrong_once = 0;
+            return snprintf(arg, _IOC_SIZE(req), "%s", name) + 1;
+        }
+        if (_IOC_NR(req) == _IOC_NR(EVIOCGSW(0))) {
+            memset(arg, 0, _IOC_SIZE(req));
+            ((unsigned char *)arg)[0] = (unsigned char)dev_word;
+            return (int)_IOC_SIZE(req);
+        }
+    }
+    return ioctl(fd, req, arg);
+}
 
 static int failures;
 
@@ -74,6 +108,7 @@ static int open_at_run;                 /* the switches stop answering once the 
 static int pic_gone_at_run;             /* the PIC takes no write once the run is started */
 static int open_at_settle;              /* the lid opens during the current settle */
 static int lever;                       /* the caller's stop input answers */
+static int lever_at_run;                /* ...from the moment the run is started (its stop lost) */
 
 static int lever_stop(void)
 {
@@ -122,7 +157,7 @@ int fake_clock_gettime(clockid_t id, struct timespec *ts)
     fake_now += 0.05;
     ts->tv_sec = (time_t)fake_now;
     ts->tv_nsec = (long)((fake_now - (double)(time_t)fake_now) * 1e9);
-    if (open_at_run || pic_gone_at_run) {
+    if (open_at_run || pic_gone_at_run || lever_at_run) {
         char run[8];
         get("sys/cnc/run", run, sizeof(run));
         if (!strcmp(run, "1")) {
@@ -130,7 +165,9 @@ int fake_clock_gettime(clockid_t id, struct timespec *ts)
                 put_switches("eight\n");        /* a word the read refuses: not closed */
             if (pic_gone_at_run)
                 unlink(T "/sys/pic/x_step_current");
-            open_at_run = pic_gone_at_run = 0;
+            if (lever_at_run)
+                lever = 1;
+            open_at_run = pic_gone_at_run = lever_at_run = 0;
         }
     }
     return 0;
@@ -162,7 +199,7 @@ static void machine(void)
     put("dev/3-001e/iio:device0/in_accel_y_raw", "-30\n");
     put("pulse", "");
     put_switches("8\n");
-    open_at_run = pic_gone_at_run = open_at_settle = lever = 0;
+    open_at_run = pic_gone_at_run = open_at_settle = lever = lever_at_run = 0;
 }
 
 static int probe(char *detail, size_t dlen)
@@ -230,6 +267,11 @@ int main(void)
     fd = open(wf, O_WRONLY | O_TRUNC); (void)!write(fd, "eight\n", 6); close(fd);
     CHECK(liveness_enclosure(why, sizeof(why)) == -1 && strstr(why, "cannot be read"),
           "a word that is no integer reads as open");
+    fd = open(wf, O_WRONLY | O_TRUNC); (void)!write(fd, "+8\n", 3); close(fd);
+    int plus = liveness_enclosure(why, sizeof(why));
+    fd = open(wf, O_WRONLY | O_TRUNC); (void)!write(fd, "-8\n", 3); close(fd);
+    CHECK(plus == -1 && liveness_enclosure(why, sizeof(why)) == -1 && strstr(why, "cannot be read"),
+          "a word with a sign (+8, -8) is a failed read: open, never closed");
     FILE *rel = fopen("enclosure-wait-word", "w");
     if (rel) {
         fputs("8\n", rel);
@@ -292,6 +334,11 @@ int main(void)
     get("sys/cnc/stop", v, sizeof(v));
     CHECK(rc == -5 && !strcmp(v, "1"), "switches that stop answering under the move stop it: -5, the head where it stood");
     machine();
+    lever_at_run = 1;                       /* the lever between the last look and the run: its stop lost */
+    rc = probe(detail, sizeof(detail));
+    get("sys/cnc/stop", v, sizeof(v));
+    CHECK(rc == -7 && !strcmp(v, "1"), "a stop that answers once the run is started stops the move: -7, cnc/stop written");
+    machine();
     pic_gone_at_run = 1;
     rc = probe(detail, sizeof(detail));
     CHECK(rc == -4 && strstr(detail, "pic/x_step_current"), "a hold current the PIC refuses after the move: the probe's fault");
@@ -306,6 +353,17 @@ int main(void)
      * stand-down's 33 lands over the run current's 135 as 335. */
     CHECK(rc == 0 && !strcmp(lock, "0") && !strcmp(mode, "8") && !strcmp(v, "1") && !strncmp(cur, "33", 2) &&
           pulse_bytes() > 0, "a still head: the setup written, the run started, no motion, the hold current back");
+    /* The switch device read, a device at its path reporting the doors
+     * closed: one that reports another name is not the switches. */
+    machine();
+    unsetenv("GF_SWITCH_WORD_FILE");
+    setenv("GF_SWITCH_DEV", "/dev/null", 1);
+    dev_word = DOORS_CLOSED;
+    name_wrong_once = 1;
+    CHECK(probe(detail, sizeof(detail)) == -2 && !written("sys/cnc/motor_lock") && pulse_bytes() == 0,
+          "a switch device of another name: the enclosure reads open, the probe moves nothing");
+    CHECK(liveness_enclosure(why, sizeof(why)) == 0, "the switches' name on the same device: closed");
+    dev_word = -1;
     unsetenv("GF_SWITCH_WORD_FILE");
     unsetenv("GF_SYSFS_ROOT");
     unsetenv("GF_IIO_ROOT");

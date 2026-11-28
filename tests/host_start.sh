@@ -18,8 +18,9 @@
 # notice names the fourteen overrides set here (the four test hooks
 # among them), names only, and none that is not set. Then the daemon is
 # started again with FORGECTRL_HOST_TEST unset, the same four test hooks
-# set, and two more: the switch word as a file holding a closed lid, and
-# the lens hunt's sysfs tree. It must answer the read on its machine paths
+# set, and two more: the switch word as a file holding a closed lid and
+# the extension host's stand-in (FORGECTRL_FORGEEXT). It must answer the
+# read on its machine paths
 # (the sysfs tree, the switch device and the pulse device absent, each
 # read fail-closed; the run directory /run/forgefirm, where no marker is,
 # so the read says the motors are not released, from both readers), name
@@ -46,6 +47,8 @@ mkdir "$T/data" "$T/run" "$T/sys" "$T/bin"
 mkdir "$T/sys/pic" "$T/sys/head"
 echo 694 > "$T/sys/pic/water_temp_1"
 printf 'id=044c\nserial=987654321\nversion=0bb13047\nreg5=00001000\nreg6=01111110\n' > "$T/sys/head/info"
+# the head lamp a daemon that ended during a head capture left lit
+echo 512 > "$T/sys/head/white_led"
 for b in iw grblHAL_glowforge gfcloud.py; do
     printf '#!/bin/sh\necho "%s $*" >> "%s/started"\n' "$b" "$T" > "$T/bin/$b"
     chmod +x "$T/bin/$b"
@@ -89,6 +92,8 @@ code=$(curl -s -o "$T/status.json" -w '%{http_code}' --retry 30 --retry-connrefu
 [ "$code" = 200 ] || fail "GET /status answered '$code', not 200"
 motors status.json true "the hook's run directory was not read"
 echo "  ok: GET /status answered 200, the motors released by the hook's run directory, both readers"
+[ "$(cat "$T/sys/head/white_led")" = 0 ] || fail "the head lamp left lit is $(cat "$T/sys/head/white_led") after the start, not 0"
+echo "  ok: the head lamp left lit is put out at the start"
 [ ! -e "$T/data/reset-requested" ] || fail "a reset request no boot carried out is still in the folder"
 grep -q "requested and not carried out at this boot; the request is withdrawn" "$T/out"     || fail "the withdrawn reset request is not named"
 echo "  ok: a reset request no boot carried out is withdrawn at start, and named"
@@ -147,7 +152,8 @@ echo 8 > "$T/closed-word"       # the lid and the interlock closed, as a host st
 env FORGECTRL_DATA_DIR="$T/data" FORGECTRL_CONF="$T/data/forgefirm.conf" \
     FFLOG_CONF="$T/data/forgefirm.conf" FFLOG_SOCK="$T/no-log" FFLOG_STDERR=1 \
     GF_RUN_DIR="$T/run" GF_SYSFS_ROOT="$T/sys/" GF_SWITCH_DEV="$T/no-switches" \
-    GF_PULSE_DEV="$T/no-pulse-device" GF_SWITCH_WORD_FILE="$T/closed-word" GF_SYSFS_DIR="$T/sys" \
+    GF_PULSE_DEV="$T/no-pulse-device" GF_SWITCH_WORD_FILE="$T/closed-word" \
+    FORGECTRL_FORGEEXT="$T/bin/not-the-host" \
     FORGECTRL_GRBL_BIN="$T/bin/grblHAL_glowforge" FORGECTRL_CLOUD_BIN="$T/bin/gfcloud.py" \
     FORGECTRL_PORT=$HTTP_PORT FORGECTRL_TLS_PORT=$TLS_PORT PATH="$T/bin:$PATH" \
     "$BUILD/forgectrl" > "$T/out" 2>&1 &
@@ -166,14 +172,16 @@ wait $PID || fail "off a host test, the daemon exited $? on SIGTERM"
 PID=
 line=$(grep -m1 'environment overrides in force: ' "$T/out") || fail "off a host test, no start notice names the overrides"
 named=" ${line##*environment overrides in force: } "
-for v in GF_RUN_DIR GF_SYSFS_ROOT GF_SWITCH_DEV GF_PULSE_DEV GF_SWITCH_WORD_FILE GF_SYSFS_DIR; do
+for v in GF_RUN_DIR GF_SYSFS_ROOT GF_SWITCH_DEV GF_PULSE_DEV GF_SWITCH_WORD_FILE \
+         FORGECTRL_FORGEEXT; do
     case "$named" in *" $v "*) fail "off a host test, the notice names the test hook $v as in force" ;; esac
 done
 case "$named" in *" FORGECTRL_DATA_DIR "*) ;; *) fail "off a host test, the notice does not name FORGECTRL_DATA_DIR" ;; esac
 line=$(grep -m1 'test hooks set and ignored' "$T/out") || fail "off a host test, no notice names the ignored hooks"
 case "$line" in *=*) fail "the ignored-hooks notice carries a value: $line" ;; esac
 named=" ${line##*: } "
-for v in GF_RUN_DIR GF_SYSFS_ROOT GF_SWITCH_DEV GF_PULSE_DEV GF_SWITCH_WORD_FILE GF_SYSFS_DIR; do
+for v in GF_RUN_DIR GF_SYSFS_ROOT GF_SWITCH_DEV GF_PULSE_DEV GF_SWITCH_WORD_FILE \
+         FORGECTRL_FORGEEXT; do
     case "$named" in *" $v "*) ;; *) fail "off a host test, the ignored-hooks notice does not name $v" ;; esac
 done
 echo "  ok: off a host test, the six test hooks are named as ignored and none as in force"

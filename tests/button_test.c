@@ -56,6 +56,7 @@ static double release_at = -1.0;        /* the button lets go here (-1: held) */
 static int button_down = 1;
 static int real_pause;                  /* each fake sleep also sleeps 1 ms */
 static int (*level_at)(double now);     /* the button's level on the clock, when set */
+static const char *dev_name = "switches";   /* the name the device reports */
 
 int fake_clock_gettime(clockid_t id, struct timespec *ts)
 {
@@ -91,6 +92,9 @@ int fake_ioctl(int fd, unsigned long req, ...)
     va_start(ap, req);
     uint8_t *sw = va_arg(ap, uint8_t *);
     va_end(ap);
+    /* the device's name: the switches' (switchdev.h), unless a case says */
+    if (_IOC_TYPE(req) == 'E' && _IOC_NR(req) == _IOC_NR(EVIOCGNAME(0)) && _IOC_DIR(req) == _IOC_READ)
+        return snprintf((char *)sw, _IOC_SIZE(req), "%s", dev_name) + 1;
     int down = level_at ? level_at(fake_now) : button_down && (release_at < 0 || fake_now < release_at);
     sw[0] = down ? (uint8_t)(1u << SW_BIT_BUTTON) : 0;
     sw[1] = 0;
@@ -275,6 +279,14 @@ int main(void)
     CHECK(strcmp(button_state(), "cancelled") == 0 && ended_n == 2, "its cancel runs the hook once");
     real_pause = 0;
     button_wait_ended = NULL;
+
+    printf("F. a device that reports another name is not read\n");
+    button_down = 1;
+    release_at = -1.0;
+    dev_name = "gpio-keys";
+    CHECK(read_button() == -1, "the button held on a device named otherwise: unreadable, never a press");
+    dev_name = "switches";
+    CHECK(read_button() == 1, "the switches' name again: the press reads");
 
     printf(failures ? "button_test: %d FAILED\n" : "button_test: all ok\n", failures);
     return failures ? 1 : 0;

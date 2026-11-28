@@ -23,6 +23,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <sys/eventfd.h>
+#include <sys/resource.h>
 #include <unistd.h>
 
 static volatile sig_atomic_t requested;
@@ -83,6 +84,19 @@ pid_t stopsig_fork(void)
     pthread_sigmask(SIG_SETMASK, &was, NULL);
     errno = err;
     return pid;
+}
+
+int stopsig_fd_ceiling(void)
+{
+    struct rlimit rl;
+    return getrlimit(RLIMIT_NOFILE, &rl) != 0 || rl.rlim_cur > 65536 ? 65536 : (int)rl.rlim_cur;
+}
+
+void stopsig_close_inherited(int ceiling)
+{
+    if (close_range(3, ~0U, 0) != 0)
+        for (int fd = 3; fd < ceiling; fd++)
+            close(fd);
 }
 
 void stopsig_wait(void)

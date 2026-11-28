@@ -92,9 +92,6 @@
  * (testhook.h), and FORGECTRL_GRBL_BIN and FORGECTRL_CLOUD_BIN override
  * the two controllers; unset, each is the path below. GF_PULSE_DEV and
  * the two binaries must be absolute paths, or they are refused. */
-#ifndef GF_SYSFS
-#define GF_SYSFS "/sys/glowforge/"
-#endif
 #ifndef PULSE_DEV
 #define PULSE_DEV  "/dev/glowforge"
 #endif
@@ -125,13 +122,6 @@ static const char *env_or(const char *name, const char *def)
 {
     const char *v = getenv(name);
     return (v && *v) ? v : def;
-}
-
-/* GF_SYSFS_ROOT ends with '/', as status.c reads it. */
-static const char *sysfs_root(void)
-{
-    const char *r = ff_test_hook("GF_SYSFS_ROOT");
-    return r ? r : GF_SYSFS;
 }
 
 /* The pulse device: the test hook GF_PULSE_DEV in a host-test run
@@ -247,6 +237,8 @@ static int chld_efd = -1;          /* SIGCHLD lands here; the loop waits on it *
 
 static int wr_attr(const char *attr, const char *val);
 static int wr_enable_once(void);
+static int kernel_oopsed(void);
+#define OOPS_WORDS "the kernel has had an oops: every run is refused until the machine restarts"
 
 static double wall_s(void)
 {
@@ -260,7 +252,7 @@ static double wall_s(void)
 static int rd_attr(const char *attr, char *buf, size_t len)
 {
     char path[96];
-    snprintf(path, sizeof(path), "%s%s", sysfs_root(), attr);
+    snprintf(path, sizeof(path), "%s%s", ff_sysfs_root(), attr);
     buf[0] = '\0';
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0)
@@ -547,9 +539,9 @@ static int sweep_stop(void)
  * the probe must wait and run again - the enclosure opened between the
  * gate's own check and the move, under the move, or before or during the
  * lens hunt, or the kernel is still playing the last program: nothing is
- * decided (a third move stopped under an opening with no whole move
- * between is a fault); 4 when the stop lever ended it, the move unstarted
- * when it landed before the run. The fans are not quieted for
+ * decided (a third move stopped, under an opening or the lever, with no
+ * whole move between is a fault); 4 when the stop lever ended it, the
+ * move unstarted when it landed before the run. The fans are not quieted for
  * the probe: its verdict is peak-to-peak over a commanded move, and the
  * moving and dead thresholds sit twice away from what the bench
  * reference reads with its fans at their idle duty. */
@@ -562,10 +554,11 @@ static char probe_detail[96];       /* the last probe's outcome text */
  * things that would are the probe, which is skipped (motion stays
  * unverified; the controller still starts, and takes the release over),
  * and a switch to cloud mode, whose homing moves the head, which is
- * refused. The lens motor is not released: it stays at its hold
- * current, and the lens sweep before a GRBL controller
- * (lens_sweep_locked) still runs under the marker. It steps Z alone,
- * behind the enclosure check every spawn passes. */
+ * refused. The release is X and Y's alone: the lens driver is disabled
+ * at its low current by the head's safe state every controller exit
+ * writes (head/safe), not by the release, and the lens sweep before a
+ * GRBL controller (lens_sweep_locked) still runs under the marker. It
+ * steps Z alone, behind the enclosure check every spawn passes. */
 static int motors_released(void)
 {
     char path[256];
@@ -573,12 +566,13 @@ static int motors_released(void)
     return access(path, F_OK) == 0;
 }
 
-/* Moves an opening enclosure stopped since the last move that ran whole.
- * Each one leaves the head where the stop caught it, toward +X of its
- * start, and the next probe goes +X first from there; a probe that moved
- * nothing (the enclosure open before its move, a busy kernel, the lever)
- * brings the head no nearer its start, so only a whole move ends the
- * count. The count bounds the walk to PROBE_STOPPED_MAX out legs. */
+/* Moves stopped since the last move that ran whole, by an opening
+ * enclosure or by the lever under the move. Each one leaves the head
+ * where the stop caught it, toward +X of its start, and the next probe
+ * goes +X first from there; a probe that moved nothing (the enclosure
+ * open before its move, a busy kernel, the lever before its move) brings
+ * the head no nearer its start, so only a whole move ends the count. The
+ * count bounds the walk to PROBE_STOPPED_MAX out legs. */
 #define PROBE_STOPPED_MAX 3
 static int moves_stopped;
 
@@ -670,6 +664,12 @@ static int probe_sequence(int fd)
              * retries. */
             rd_attr("cnc/state", st, sizeof(st));
             rd_attr("cnc/faults", faults, sizeof(faults));
+            if (kernel_oopsed()) {
+                snprintf(detail, sizeof(probe_detail), "%s", OOPS_WORDS);
+                fflog(LOG_CRIT, "super: MOTION FAULT - the kernel refused the stepper enable: %s. "
+                                "A Retry cannot clear it.", detail);
+                return 0;
+            }
             snprintf(detail, sizeof(probe_detail), "the kernel refused the stepper enable "
                      "(state %s, faults %s)", st[0] ? st : "unreadable", faults[0] ? faults : "unreadable");
             fflog(LOG_CRIT, "super: MOTION FAULT - %s. Controllers stay down (Retry, or the "
@@ -689,23 +689,24 @@ static int probe_sequence(int fd)
         fflog(rc == -3 ? LOG_NOTICE : LOG_INFO, "super: liveness probe: %s - %s",
               rc == 1 ? "MOTION OK" : rc == 0 ? "NO MOTION"
               : rc == -3 ? "WAITS" : "ERROR", detail);
-        /* A lever that landed while the probe ran, before its move (which
-         * then never started) or under it: what it stopped says nothing
-         * about the drivers, and the lens stays where it is. */
-        if (probe_aborted() || rc == -6)
-            goto aborted;
-        if (rc == -5) {
-            /* The move was stopped under an opening: wait for the
-             * enclosure and probe again, but not without bound. */
-            if (++moves_stopped < PROBE_STOPPED_MAX)
-                return 3;
+        /* A move stopped under an opening (-5) or under the lever (-7)
+         * leaves the head toward +X of its start: each counts toward the
+         * walk's bound, and the stop that reaches it is the fault. */
+        if ((rc == -5 || rc == -7) && ++moves_stopped >= PROBE_STOPPED_MAX) {
             moves_stopped = 0;
-            snprintf(detail, sizeof(probe_detail), "the enclosure opened under the probe's move %d "
-                     "times", PROBE_STOPPED_MAX);
+            snprintf(detail, sizeof(probe_detail), "the probe's move was stopped %d times",
+                     PROBE_STOPPED_MAX);
             fflog(LOG_CRIT, "super: MOTION FAULT - %s with no whole move between: the head stands "
                             "off its start. Controllers stay down (retry via POST /mode).", detail);
             return 0;
         }
+        /* A lever that landed while the probe ran, before its move (which
+         * then never started) or under it: what it stopped says nothing
+         * about the drivers, and the lens stays where it is. */
+        if (probe_aborted() || rc == -6 || rc == -7)
+            goto aborted;
+        if (rc == -5)
+            return 3;   /* stopped under an opening: wait for the enclosure, then probe */
         if (rc == 0 || rc == 1)
             moves_stopped = 0;  /* a move that ran whole, out and back */
         if (rc == -3)
@@ -714,6 +715,12 @@ static int probe_sequence(int fd)
             /* The probe failed on the machine (a write the kernel or the
              * PIC refused, the run, the samples): no rail cycle would
              * mend that, and a live gantry would read as dead. */
+            if (kernel_oopsed()) {
+                fflog(LOG_CRIT, "super: MOTION FAULT - the motion probe failed: %s; %s. A Retry "
+                                "cannot clear it.", detail, OOPS_WORDS);
+                snprintf(detail, sizeof(probe_detail), "%s", OOPS_WORDS);
+                return 0;
+            }
             fflog(LOG_CRIT, "super: MOTION FAULT - the motion probe failed: %s. "
                             "Controllers stay down (retry via POST /mode).", detail);
             return 0;
@@ -777,7 +784,7 @@ aborted:
 static int wr_attr_try(const char *attr, const char *val)
 {
     char path[96];
-    snprintf(path, sizeof(path), "%s%s", sysfs_root(), attr);
+    snprintf(path, sizeof(path), "%s%s", ff_sysfs_root(), attr);
     int fd = open(path, O_WRONLY | O_CLOEXEC);
     if (fd < 0)
         return errno;
@@ -844,6 +851,28 @@ static void safing_pair(void)
  * again, and each further try would be another rail cycle over a faulting
  * driver, which nothing here does to recover. Returns 0 when the kernel
  * took it. */
+/* The kernel's taint mask: TAINT_DIE (bit 7) is set once any task has
+ * oopsed and the kernel lived on (panic_on_oops off, root's sysctl).
+ * After that the module refuses every run until a restart, though its
+ * state reads idle: no Retry and no Motion check helps, and forgectrl
+ * says so. 0 when the mask cannot be read. */
+#ifndef KERNEL_TAINTED
+#define KERNEL_TAINTED "/proc/sys/kernel/tainted"
+#endif
+#define TAINT_DIE_BIT  (1ul << 7)
+static int kernel_oopsed(void)
+{
+    char buf[32];
+    int fd = open(KERNEL_TAINTED, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return 0;
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0)
+        return 0;
+    buf[n] = '\0';
+    return (strtoul(buf, NULL, 10) & TAINT_DIE_BIT) != 0;
+}
 static int wr_enable_once(void)
 {
     int err = wr_attr_try("cnc/enable", "1");
@@ -1103,6 +1132,7 @@ static int spawn_output_relay(const char *tag)
  * exec. Returns 0, or -1 when the controller must not run. */
 static int ctl_dies_with_daemon(pid_t daemon)
 {
+    /* SIGKILL, not SIGTERM, which can hang: a crash's kill inside a GRBL settings write costs that block, restored to defaults at the next start. */
     if (prctl(PR_SET_PDEATHSIG, SIGKILL) != 0)
         return -1;
     return getppid() == daemon ? 0 : -1;
@@ -1132,7 +1162,7 @@ static int head_safe_write(void)
 {
     static int missing_said;
     char path[96];
-    snprintf(path, sizeof(path), "%shead/safe", sysfs_root());
+    snprintf(path, sizeof(path), "%shead/safe", ff_sysfs_root());
     int fd = open(path, O_WRONLY | O_CLOEXEC);
     if (fd < 0 && errno == ENOENT) {
         if (!missing_said) {
@@ -1190,6 +1220,7 @@ static void controller_record(ctl_t ctl)
         fclose(f);
     }
     prev[strcspn(prev, "\n")] = '\0';
+    /* The cloud client gets no --no-hunt and no marker from here: a switch from GRBL always gets the connect-time hunt. */
     if (ctl == Ctl_Cloud && strcmp(prev, "cloud") != 0 && unlink(nohunt_marker()) == 0)
         fflog(LOG_NOTICE, "super: the cloud client follows %s: it hunts at its start (the no-hunt "
                           "marker removed)", prev[0] ? prev : "no recorded controller");
@@ -1217,6 +1248,14 @@ static void spawn_locked(ctl_t ctl)
     if (broker_fd < 0) {
         respawn_at = wall_s() + BROKER_RETRY_S;
         return;
+    }
+    /* The module refuses every run after an oops, under an idle state no
+     * controller can tell from a working one: the log says it once. */
+    static int oops_said;
+    if (!oops_said && kernel_oopsed()) {
+        oops_said = 1;
+        fflog(LOG_CRIT, "super: %s - the %s controller starts, and its runs are refused", OOPS_WORDS,
+              ctl_name(ctl));
     }
     const char *bin = ctl_bin(ctl);
     if (!bin) {
@@ -1466,6 +1505,7 @@ static void stop_locked(void)
     cool_controller_stopped();
 
     double deadline = wall_s() + STOP_TERM_WAIT_S;
+    int kills = 0;
     while (child_pid == pid) {
         pthread_mutex_unlock(&mu);
         int status;
@@ -1482,6 +1522,15 @@ static void stop_locked(void)
         if (child_pid != pid || (r < 0 && errno == ECHILD))
             break;
         if (wall_s() > deadline) {
+            /* A process SIGKILL has not ended in STOP_TERM_WAIT_S waits
+             * in the kernel, where no signal reaches it (after an oops
+             * under the driver's mutex): said once, then the kills and
+             * the safing pair go on. */
+            if (++kills == 2)
+                fflog(LOG_CRIT, "super: the %s controller (pid %d) outlived SIGKILL for %d s: it "
+                                "waits in the kernel, and only a restart ends it%s%s",
+                      ctl_name(child_ctl), (int)pid, STOP_TERM_WAIT_S,
+                      kernel_oopsed() ? "; " : "", kernel_oopsed() ? OOPS_WORDS : "");
             fflog(LOG_WARNING, "super: escalating to SIGKILL");
             kill(-pid, SIGKILL);
             kill(pid, SIGKILL);
@@ -1514,8 +1563,9 @@ static void stop_locked(void)
  * repeated in this hold (a sensor stuck clear would drive the carriage
  * onto its stop at every start) until a fresh hold or a hunt that finds
  * the edge. A standing motor release does not skip it: the release is X
- * and Y's, the lens motor stays at its hold current, and the sweep writes
- * the lens motor's attributes alone, behind the same enclosure check.
+ * and Y's (the lens driver is disabled by the head's safe state at every
+ * controller exit, not by the release), and the sweep writes the lens
+ * motor's attributes alone, behind the same enclosure check.
  * 1 when the spawn goes ahead, 0 when it waits: the sweep was ended,
  * supervision suspended, or the enclosure is open. */
 static int lens_sweep_locked(void)
@@ -1671,11 +1721,23 @@ static void pass_locked(void)
                 char st[24] = "", faults[16] = "";
                 if (!idle && rd_attr("cnc/state", st, sizeof(st)) == 0 && !strcmp(st, "fault"))
                     rd_attr("cnc/faults", faults, sizeof(faults));
+                /* Disabled reads idle, and every run is refused in it until
+                 * an enable: one written by hand since the probe passed
+                 * takes the probe's result with it, and the probe that
+                 * runs again enables the rail. */
+                int disabled = idle && rd_attr("cnc/state", st, sizeof(st)) == 0 && !strcmp(st, "disabled");
                 pthread_mutex_lock(&mu);
                 if (suspended)
                     go = 0;     /* a stop landed while the lock was down: the next pass decides */
-                else if (idle)
+                else if (idle) {
                     respawn_wait_idle = 0;
+                    if (disabled && probed) {
+                        probed = 0;
+                        probe_skipped = 0;
+                        fflog(LOG_WARNING, "super: the kernel reads disabled after the controller left - "
+                                           "the motion probe runs again before the respawn");
+                    }
+                }
                 else if (!strcmp(st, "fault")) {
                     respawn_wait_idle = 0;
                     go = 0;
@@ -1781,8 +1843,13 @@ static void *super_main(void *arg)
         int lamp = lamp_pending;
         lamp_pending = 0;
         pthread_mutex_unlock(&mu);
-        if (lamp)
-            cam_lamp_apply_idle();
+        /* A camera request that holds the lamp's lock leaves the lamp
+         * owed to a later pass: this thread never waits behind it. */
+        if (lamp && cam_lamp_try_apply_idle() != 0) {
+            pthread_mutex_lock(&mu);
+            lamp_pending = 1;
+            pthread_mutex_unlock(&mu);
+        }
         loop_wait(LOOP_TICK_MS);
         pthread_mutex_lock(&mu);
     }
@@ -2009,6 +2076,31 @@ void super_shutdown(void)
 
 int super_mode_switch(const char *mode, const char *as, char *err, size_t elen)
 {
+    return super_mode_switch_ex(mode, as, 1, err, elen);
+}
+
+int super_cloud_selected(void)
+{
+    pthread_mutex_lock(&mu);
+    int cloud = want == Ctl_Cloud;
+    pthread_mutex_unlock(&mu);
+    return cloud;
+}
+
+int super_mode_leave_cloud(char *err, size_t elen)
+{
+    pthread_mutex_lock(&mu);
+    int cloud = want == Ctl_Cloud, live = child_pid > 0 || probing;
+    if (cloud && !live)
+        want = Ctl_Grbl;        /* nothing runs: the next start is GRBL's */
+    pthread_mutex_unlock(&mu);
+    if (!cloud || !live)
+        return 0;
+    return super_mode_switch("grbl", NULL, err, elen);
+}
+
+int super_mode_switch_ex(const char *mode, const char *as, int persist, char *err, size_t elen)
+{
     ctl_t target;
     if (!strcmp(mode, "grbl"))
         target = Ctl_Grbl;
@@ -2053,7 +2145,7 @@ int super_mode_switch(const char *mode, const char *as, char *err, size_t elen)
 
     switch_takeover();
 
-    if (settings_set("controller_mode", mode) != 0) {
+    if (persist && settings_set("controller_mode", mode) != 0) {
         snprintf(err, elen, "cannot persist controller_mode");
         return -1;
     }

@@ -318,7 +318,7 @@ char *record_html(const json_t *rec, const json_t *docs, const json_t *wizards,
     put_row(&b, "Head id", sget(head, "serial_hash"));
     put_row(&b, "Head version", sget(head, "version"));
     put_row(&b, "Firmware at the setup", sget(machine, "firmware"));
-    put_row(&b, "Build", sget(machine, "build_kind"));
+    put_row(&b, "Build", sget(machine, "build"));
     sb_put(&b, "</table>\n");
 
     /* The acknowledgment */

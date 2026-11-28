@@ -21,10 +21,13 @@
  * detail naming which and why (a fault of its own: a live gantry would
  * read as dead), -5 = the enclosure opened (or stopped answering) under
  * the move, which was stopped where it stood, toward +X of its start,
- * -6 = stop answered just before the move, which never started. stop (may
- * be NULL) is asked there, after the current settle and the program
- * write, as the enclosure is: a kernel at idle loses a stop written to
- * it, so the caller's own stop cannot end a move that has not begun. With
+ * -6 = stop answered just before the move, which never started, -7 = stop
+ * answered under the move, which was stopped where it stood, toward +X of
+ * its start. stop (may be NULL) is asked
+ * there, after the current settle and the program write, as the
+ * enclosure is, and with every sample of the move: a kernel at idle
+ * loses a stop written to it, so the caller's own stop cannot end a move
+ * that had not begun when it wrote it, and the probe writes its own. With
  * -2, -3 and -5 the caller waits and asks again. detail gets a short
  * human-readable result line either way. */
 int liveness_probe(int pulse_fd, char *detail, size_t dlen, int (*stop)(void));

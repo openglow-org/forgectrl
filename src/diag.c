@@ -32,6 +32,7 @@
 #include "status.h"
 #include "super.h"
 #include "wizdark.h"
+#include "paths.h"
 #include "testhook.h"
 
 #include <fcntl.h>
@@ -43,17 +44,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define GF_SYSFS   "/sys/glowforge/"
 #define MARKER     "/run/forgefirm-diag.active"
-
-/* The test hook GF_SYSFS_ROOT moves the tree in a host-test run
- * (testhook.h), as status.c reads it (it ends with '/'); else GF_SYSFS
- * stands. */
-static const char *sysfs_root(void)
-{
-    const char *r = ff_test_hook("GF_SYSFS_ROOT");
-    return r ? r : GF_SYSFS;
-}
 
 /* Settle gate: the edges are read only from a stationary loop
  * (split-half mean drift over the window) with the sensors in
@@ -89,7 +80,7 @@ static char st_result[768];      /* JSON object, or "" while running */
 static long rd_long(const char *attr)
 {
     char path[128], buf[24];
-    snprintf(path, sizeof(path), "%s%s", sysfs_root(), attr);
+    snprintf(path, sizeof(path), "%s%s", ff_sysfs_root(), attr);
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0)
         return -1;
