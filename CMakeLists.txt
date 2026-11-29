@@ -266,7 +266,10 @@ target_link_libraries(holds_test jansson)
 # write period inside the reader's window, the holds directory literal, a
 # silent host's files going stale, and the required-holds markers: their
 # directory literal, install.h's against holds.h's, and a marker with no
-# hold file holding alone. clock_gettime is wrapped so that
+# hold file holding alone. The claims on the Grbl sender share the wire:
+# run.h's directory for them is the run directory's sender-out, and a
+# claim the host's holdkeep writes there is taken up by senderout.c's own
+# reader. clock_gettime is wrapped so that
 # every clock but CLOCK_MONOTONIC reads far from it, and a stamp from
 # another clock reads stale. Built from the host's own holdkeep.c
 # when FORGEEXT_SRC names forgeext's src directory (build.yml checks that
@@ -278,9 +281,11 @@ if(FORGEEXT_SRC)
   if(NOT EXISTS "${FORGEEXT_SRC}/holdkeep.c")
     message(FATAL_ERROR "FORGEEXT_SRC=${FORGEEXT_SRC} holds no holdkeep.c")
   endif()
-  add_executable(holds_wire_test tests/holds_wire_test.c src/holds.c "${FORGEEXT_SRC}/holdkeep.c")
+  add_executable(holds_wire_test tests/holds_wire_test.c src/holds.c src/senderout.c src/lease.c src/fflog.c
+                 "${FORGEEXT_SRC}/holdkeep.c")
   target_include_directories(holds_wire_test PRIVATE "${FORGEEXT_SRC}")
   target_compile_options(holds_wire_test PRIVATE -Wall -Wextra)
+  target_compile_definitions(holds_wire_test PRIVATE SENDEROUT_NO_THREAD=1)
   target_link_libraries(holds_wire_test -Wl,--wrap=clock_gettime jansson pthread)
 else()
   message(STATUS "holds_wire_test is left out: -DFORGEEXT_SRC=<forgeext checkout>/src builds it, as build.yml does")

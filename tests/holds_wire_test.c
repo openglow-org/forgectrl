@@ -15,16 +15,25 @@
  * host's own writer, named after the package and naming its modes, which
  * holds alone when no hold file speaks for the package (unless its modes
  * leave out the controller that runs) and is answered by the host's file
- * of the same name. The test reads the files
+ * of the same name. The claims on the Grbl sender are the third: they
+ * share the hold files' form, the host writes them where run.h says
+ * (RUN_SENDERS_DIR_DEFAULT), which is the daemon's run directory's
+ * sender-out, and a claim the host's own holdkeep_claim writes there is
+ * taken up by senderout.c's own reader (its id, raised and ts_mono) when
+ * the daemon starts. The test reads the files
  * on CLOCK_MONOTONIC, and the target wraps clock_gettime: every other
  * clock reads 2000000000 s, as in cool_engine_test's fake clock. A host that
  * stamps ts_mono on another clock writes files that read stale, and the
  * test fails. cool_engine_test holds the engine to CLOCK_MONOTONIC.
  */
 #define _GNU_SOURCE
+#include "../src/grblport.h"
 #include "../src/holds.h"
+#include "../src/paths.h"
+#include "../src/senderout.h"
 #include "holdkeep.h"
 #include "install.h"
+#include "run.h"
 
 #include <fcntl.h>
 #include <stdio.h>
@@ -50,6 +59,16 @@ int __wrap_clock_gettime(clockid_t clk, struct timespec *ts)
         return 0;
     }
     return __real_clock_gettime(clk, ts);
+}
+
+/* What senderout.c asks of the supervisor and the controller's port: no
+ * controller runs here, and taking a claim up asks neither. */
+int super_grbl_running(void) { return 0; }
+long super_grbl_pid(void) { return 0; }
+int grblport_request(grblport_set_t set, grblport_op_t op, const char *arg, char *reply, size_t len)
+{
+    (void)set, (void)op, (void)arg, (void)reply, (void)len;
+    return GRBLPORT_UNREACHABLE;
 }
 
 static double mono(void)
@@ -192,8 +211,42 @@ int main(void)
           h.standing, h.files, h.stale_required, h.reason);
     holdkeep_stop(&k);
 
+    /* The claims on the Grbl sender. The host's directory for them is the daemon's run directory
+       (its machine path, read with no test hook in force) and sender-out in it. */
+    char run[] = "/tmp/holds-wire-run-XXXXXX", senders[300], held[SENDEROUT_ID_MAX + 1] = "";
+    char was_hook[16] = "";
+    snprintf(was_hook, sizeof(was_hook), "%s", getenv("FORGECTRL_HOST_TEST") ? getenv("FORGECTRL_HOST_TEST") : "");
+    unsetenv("FORGECTRL_HOST_TEST");
+    char machine_run[200];
+    snprintf(machine_run, sizeof(machine_run), "%s/", ff_run_dir());
+    size_t mlen = strlen(machine_run);
+    CHECK(!strncmp(RUN_SENDERS_DIR_DEFAULT, machine_run, mlen) && !strcmp(RUN_SENDERS_DIR_DEFAULT + mlen, "sender-out"),
+          "the host writes its sender claims in %s, the daemon reads them in %ssender-out", RUN_SENDERS_DIR_DEFAULT,
+          machine_run);
+    /* The host's own writer, a claim taken in the run directory the test moves the daemon's to, and the
+       daemon's own reader taking it up at its start. */
+    if (!mkdtemp(run)) {
+        printf("FAIL mkdtemp\n");
+        return 1;
+    }
+    setenv("FORGECTRL_HOST_TEST", "1", 1);
+    setenv("GF_RUN_DIR", run, 1);
+    snprintf(senders, sizeof(senders), "%s/%s", run, RUN_SENDERS_DIR_DEFAULT + mlen);
+    CHECK(holdkeep_start(&k, senders, HOLDKEEP_MAIN_S, err, sizeof(err)) == 0, "the claims' keeper did not start: %s", err);
+    holdkeep_set(&k, NULL, 0);
+    CHECK(holdkeep_claim(&k, "org.example.sender", "keeps the Grbl sender out") == 0, "the host's claim was not written");
+    senderout_init();
+    CHECK(senderout_holder(held, sizeof(held)) && !strcmp(held, "org.example.sender"),
+          "the daemon did not take up the claim the host wrote: holder [%s]", held);
+    holdkeep_stop(&k);
+    unsetenv("GF_RUN_DIR");
+    if (was_hook[0])
+        setenv("FORGECTRL_HOST_TEST", was_hook, 1);
+    else
+        unsetenv("FORGECTRL_HOST_TEST");
+
     char cmd[600];
-    snprintf(cmd, sizeof(cmd), "rm -rf %s %s", dir, req);
+    snprintf(cmd, sizeof(cmd), "rm -rf %s %s %s", dir, req, run);
     if (system(cmd) != 0)
         fails++;
     printf("%s: holds_wire_test, %d failure%s\n", fails ? "FAIL" : "PASS", fails, fails == 1 ? "" : "s");

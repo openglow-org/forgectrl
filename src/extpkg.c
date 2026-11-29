@@ -441,6 +441,104 @@ static const char *consent_of(const json_t *inspected)
     return "button";
 }
 
+/* ---- a page's calls through the host (extpkg.h) ----------------------------------- */
+
+static pthread_mutex_t page_mu = PTHREAD_MUTEX_INITIALIZER;
+static int page_running;
+static struct {
+    char id[64];
+    int running;
+    double left, at;        /* the calls left in its budget, as of at */
+} page_pkgs[EXTPKG_PAGE_IDS];
+
+/* The budget of one entry, given back up to now. A clock read earlier
+ * than the last gives nothing back. */
+static void page_refill(int i, double now)
+{
+    if (now > page_pkgs[i].at) {
+        page_pkgs[i].left += (now - page_pkgs[i].at) * EXTPKG_PAGE_RATE;
+        if (page_pkgs[i].left > EXTPKG_PAGE_BURST)
+            page_pkgs[i].left = EXTPKG_PAGE_BURST;
+    }
+    page_pkgs[i].at = now;
+}
+
+/* A page's call may run: 0 with its slot taken (page_end gives it back),
+ * or the status to refuse with and the words. Never waits. */
+static int page_begin(const char *id, char *why, size_t wlen)
+{
+    double now = extpkg_clock();
+    pthread_mutex_lock(&page_mu);
+    int at = -1, spare = -1;
+    for (int i = 0; i < EXTPKG_PAGE_IDS && at < 0; i++)
+        if (page_pkgs[i].id[0] && !strcmp(page_pkgs[i].id, id))
+            at = i;
+    /* A new package takes an empty entry, or one whose package has
+     * nothing running and its budget whole again, which is as good as
+     * never seen. */
+    for (int i = 0; i < EXTPKG_PAGE_IDS && at < 0 && spare < 0; i++) {
+        if (page_pkgs[i].id[0])
+            page_refill(i, now);
+        if (!page_pkgs[i].id[0] || (!page_pkgs[i].running && page_pkgs[i].left >= EXTPKG_PAGE_BURST))
+            spare = i;
+    }
+    int refuse = 0;
+    if (at < 0 && spare < 0) {
+        refuse = 503;
+        snprintf(why, wlen, "too many packages' pages are calling at once: try again in a moment");
+    } else {
+        if (at < 0) {
+            at = spare;
+            snprintf(page_pkgs[at].id, sizeof(page_pkgs[at].id), "%s", id);
+            page_pkgs[at].running = 0;
+            page_pkgs[at].left = EXTPKG_PAGE_BURST;
+            page_pkgs[at].at = now;
+        }
+        page_refill(at, now);
+        if (page_running >= EXTPKG_PAGE_INFLIGHT || page_pkgs[at].running >= EXTPKG_PAGE_INFLIGHT_PKG) {
+            refuse = 503;
+            snprintf(why, wlen, "the machine is busy with other calls from extension pages: try again in a moment");
+        } else if (page_pkgs[at].left < 1.0) {
+            refuse = 429;
+            snprintf(why, wlen, "this page has made too many calls: at most %.0f a second", EXTPKG_PAGE_RATE);
+        } else {
+            page_pkgs[at].left -= 1.0;
+            page_pkgs[at].running++;
+            page_running++;
+        }
+    }
+    pthread_mutex_unlock(&page_mu);
+    return refuse;
+}
+
+static void page_end(const char *id)
+{
+    pthread_mutex_lock(&page_mu);
+    page_running--;
+    for (int i = 0; i < EXTPKG_PAGE_IDS; i++)
+        if (page_pkgs[i].id[0] && !strcmp(page_pkgs[i].id, id)) {
+            page_pkgs[i].running--;
+            break;
+        }
+    pthread_mutex_unlock(&page_mu);
+}
+
+/* The host's command for a page, inside the page's bounds: its exit
+ * status as extpkg_cli's, or -2 with *status and why set when a bound
+ * refused it (nothing ran). */
+static int page_cli(const char *id, const char *const argv[], char **out, int *status, char *why, size_t wlen)
+{
+    int refuse = page_begin(id, why, wlen);
+    if (refuse) {
+        *out = NULL;
+        *status = refuse;
+        return -2;
+    }
+    int rc = extpkg_cli(argv, out);
+    page_end(id);
+    return rc;
+}
+
 char *extpkg_settings_json(const char *id, const char *patch, int *status, char *why, size_t wlen)
 {
     char *out = NULL;
@@ -462,7 +560,10 @@ char *extpkg_settings_json(const char *id, const char *patch, int *status, char 
     }
     /* A refusal exits 1 with the host's words on stdout: an exit status
      * that is not 0 is an answer, and only no answer at all is 502. */
-    if (extpkg_cli(argv, &out) < 0 || !out) {
+    int rc = page_cli(id, argv, &out, status, why, wlen);
+    if (rc == -2)
+        return NULL;
+    if (rc < 0 || !out) {
         free(out);
         *status = 502;
         snprintf(why, wlen, "the extension host did not answer");
@@ -592,7 +693,10 @@ char *extpkg_call_json(const char *id, const char *method, const char *path, con
         return snprintf(why, wlen, "a call's body is a JSON object of at most %d bytes", EXTPKG_CALL_BODY_MAX), NULL;
     if (body && strcmp(method, "GET") == 0)
         return snprintf(why, wlen, "a GET call has no body"), NULL;
-    if (extpkg_cli(argv, &out) < 0 || !out) {
+    int rc = page_cli(id, argv, &out, status, why, wlen);
+    if (rc == -2)
+        return NULL;
+    if (rc < 0 || !out) {
         free(out);
         *status = 502;
         snprintf(why, wlen, "the extension host did not answer");

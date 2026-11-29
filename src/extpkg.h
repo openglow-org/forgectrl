@@ -79,6 +79,24 @@ extern double (*extpkg_clock)(void);
  * the host's refusal, 502 when the host cannot be asked) and the words. */
 int extpkg_action(const char *id, const char *action, int *status, char *why, size_t wlen);
 
+/* A page's calls through the host: a call to its own service
+ * (extpkg_call_json) and its settings (extpkg_settings_json), the two the
+ * panel's bridge makes for a package's page, each a fork of this daemon
+ * and a run of the host. They are bounded here, and refused at once past
+ * a bound, never queued:
+ *   - EXTPKG_PAGE_INFLIGHT of them run at once across every package, and
+ *     EXTPKG_PAGE_INFLIGHT_PKG for one package; past either, 503;
+ *   - one package's budget is EXTPKG_PAGE_BURST calls, given back at
+ *     EXTPKG_PAGE_RATE a second on extpkg_clock; past it, 429.
+ * Nothing else run through the host shares these: the operator's own
+ * actions, an install, the M-code relay and the Setup page's package
+ * checks run whatever a page does. */
+#define EXTPKG_PAGE_INFLIGHT        4
+#define EXTPKG_PAGE_INFLIGHT_PKG    3
+#define EXTPKG_PAGE_BURST           10.0
+#define EXTPKG_PAGE_RATE            5.0
+#define EXTPKG_PAGE_IDS             16      /* the packages whose budget is kept at once */
+
 /* One call from a package's page to its own service, which the bridge
  * makes for the page: the host's `call` command, whose answer is the
  * service's status and the JSON it answered (malloc'd). method is GET or
@@ -86,8 +104,8 @@ int extpkg_action(const char *id, const char *action, int *status, char *why, si
  * bytes (a POST only; NULL for none); the host judges the rest. NULL with
  * the HTTP status to refuse with (400 for a call out of form, 409 for the
  * host's refusal - not installed, no service running, frozen while a job
- * is armed, no answer in time - and 502 when the host cannot be asked)
- * and the words. */
+ * is armed, no answer in time - 429 or 503 past the page's bounds above,
+ * and 502 when the host cannot be asked) and the words. */
 #define EXTPKG_CALL_BODY_MAX    4096
 char *extpkg_call_json(const char *id, const char *method, const char *path, const char *body, int *status, char *why,
                        size_t wlen);
@@ -145,9 +163,10 @@ char *extpkg_inspect_json(int *status, char *why, size_t wlen);
  * panel as a JSON string, and the panel is what puts it in a frame. */
 char *extpkg_ui_json(const char *id, int *status, char *why, size_t wlen);
 
-/* A package's own settings, read or patched on the operator's behalf.
- * patch is NULL to read. The host holds the schema and judges every
- * value; this only carries the request and the answer. */
+/* A package's own settings, read or patched on the operator's behalf, for
+ * the package's page through the bridge. patch is NULL to read. The host
+ * holds the schema and judges every value; this only carries the request
+ * and the answer, under the page's bounds (EXTPKG_PAGE_INFLIGHT). */
 char *extpkg_settings_json(const char *id, const char *patch, int *status, char *why, size_t wlen);
 
 /* Install the staged archive, which must be the one whose digest the

@@ -16,7 +16,13 @@
  * a command runs answered afresh and not kept past its end, a page at the
  * host's size limit relayed whole however JSON escapes it and an answer
  * past the relay's bound refused, a page's
- * call to its service is held to its form before the host runs; an install
+ * call to its service is held to its form before the host runs; a page's
+ * calls and settings held to their bounds (one package's in flight, all
+ * pages' in flight, one package's budget on the fake clock, the table of
+ * packages full), refused at once with the host not run and charged
+ * nothing, the slots given back by a call the host failed, while the
+ * operator's action, the M-code
+ * relay and a Setup check run past them; an install
  * of the archive that was shown or of none (the digest the install names,
  * held to forgectrl's own inspect and handed to the host for its read), its
  * grants its own, and the two-session install: another session's upload
@@ -50,6 +56,7 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <time.h>
 #include <unistd.h>
 
 /* close_range as spawn's child calls it: refused (ENOSYS, as a kernel
@@ -113,6 +120,46 @@ static void *enable_slow(void *arg)
     char w[300];
     extpkg_action("org.example.notify", "enable", &st, w, sizeof(w));
     return NULL;
+}
+
+/* A page's call made on a thread of its own (the page bounds' case below):
+ * the call stands in flight while the test asks others. */
+typedef struct {
+    const char *id;
+    int status;
+    char *doc;
+} page_call_t;
+
+static void *page_call(void *arg)
+{
+    page_call_t *c = arg;
+    char w[300];
+    c->doc = extpkg_call_json(c->id, "GET", "/state", NULL, &c->status, w, sizeof(w));
+    return NULL;
+}
+
+/* The lines in a file, or 0 when there is none. */
+static int lines_in(const char *path)
+{
+    int n = 0, ch;
+    FILE *f = fopen(path, "r");
+    while (f && (ch = fgetc(f)) != EOF)
+        n += ch == '\n';
+    if (f)
+        fclose(f);
+    return n;
+}
+
+/* Wait, up to 10 s, for a file to hold n lines: 1 when it does. */
+static int wait_lines(const char *path, int n)
+{
+    struct timespec t = { 0, 10 * 1000 * 1000 };
+    for (int i = 0; i < 1000; i++) {
+        if (lines_in(path) >= n)
+            return 1;
+        nanosleep(&t, NULL);
+    }
+    return 0;
 }
 
 /* The reservations' clock, which the two-session cases move on, and the
@@ -726,6 +773,204 @@ int main(void)
     doc = extpkg_call_json("org.example.notify", "GET", "/rules", NULL, &status, why, sizeof(why));
     CHECK(!doc && status == 502, "a call through a host that gives no JSON: %d %s", status, why);
     free(doc);
+
+    /* A page's bounds (extpkg.h). The stand-in counts each page call it
+     * runs and holds it until the release file stands, so calls stay in
+     * flight while others are asked; every other command it answers at
+     * once and names in the relays file. Past a bound a call is refused
+     * at once and the host is not run. */
+    {
+        char count[320], release[320], relays[320], body[1400];
+        snprintf(count, sizeof(count), "%s/page.count", dir);
+        snprintf(release, sizeof(release), "%s/page.release", dir);
+        snprintf(relays, sizeof(relays), "%s/page.relays", dir);
+        unlink(count);
+        unlink(release);
+        unlink(relays);
+        snprintf(body, sizeof(body),
+                 "case \"$1\" in call|settings) echo run >> %s\n"
+                 "  i=0; while [ ! -f %s ] && [ $i -lt 2000 ]; do sleep 0.01; i=$((i+1)); done\n"
+                 "  echo '{\"ok\": true, \"id\": \"x\", \"status\": 200, \"body\": {}}';;\n"
+                 "*) echo \"$1\" >> %s; echo '{\"ok\": true}';; esac",
+                 count, release, relays);
+        host_says(body);
+        page_call_t a[3] = { { "org.example.pagea", 0, NULL }, { "org.example.pagea", 0, NULL },
+                             { "org.example.pagea", 0, NULL } },
+                    b = { "org.example.pageb", 0, NULL };
+        pthread_t ta[3], tb;
+        for (int i = 0; i < 3; i++)
+            pthread_create(&ta[i], NULL, page_call, &a[i]);
+        int up = wait_lines(count, 3);
+        doc = extpkg_call_json("org.example.pagea", "GET", "/state", NULL, &status, why, sizeof(why));
+        CHECK(up && !doc && status == 503 && lines_in(count) == 3,
+              "one package's page past %d calls in flight: %d, the host ran %d", EXTPKG_PAGE_INFLIGHT_PKG, status,
+              lines_in(count));
+        free(doc);
+        pthread_create(&tb, NULL, page_call, &b);
+        up = wait_lines(count, 4);
+        CHECK(up, "another package's page runs beside one at its own bound: the host ran %d", lines_in(count));
+        doc = extpkg_call_json("org.example.pagec", "GET", "/state", NULL, &status, why, sizeof(why));
+        CHECK(!doc && status == 503 && lines_in(count) == 4, "a call past %d in flight in all: %d, the host ran %d",
+              EXTPKG_PAGE_INFLIGHT, status, lines_in(count));
+        free(doc);
+        doc = extpkg_settings_json("org.example.pagec", NULL, &status, why, sizeof(why));
+        CHECK(!doc && status == 503 && lines_in(count) == 4, "a page's settings past %d in flight: %d, the host ran %d",
+              EXTPKG_PAGE_INFLIGHT, status, lines_in(count));
+        free(doc);
+        /* What is not a page's runs whatever the pages do. */
+        int acted = extpkg_action("org.example.pagec", "enable", &status, why, sizeof(why));
+        char *mc = extpkg_mcode_json(165, "{}", why, sizeof(why));
+        char *wz = extpkg_wizard_json("org.example.pagec", "state", NULL, why, sizeof(why));
+        CHECK(acted == 0 && mc && wz && lines_in(relays) == 3,
+              "the operator's action, the M-code relay and a Setup check run with the pages at their bound: "
+              "action %d, mcode %s, wizard %s, relayed %d", acted, mc ? "ran" : "refused", wz ? "ran" : "refused",
+              lines_in(relays));
+        free(mc);
+        free(wz);
+        write_file(release, "", 0644);
+        int ok = 0;
+        for (int i = 0; i < 3; i++) {
+            pthread_join(ta[i], NULL);
+            ok += a[i].doc && a[i].status == 200;
+            free(a[i].doc);
+        }
+        pthread_join(tb, NULL);
+        ok += b.doc && b.status == 200;
+        free(b.doc);
+        CHECK(ok == 4, "the four calls in flight answered: %d of 4", ok);
+        doc = extpkg_call_json("org.example.pagea", "GET", "/state", NULL, &status, why, sizeof(why));
+        CHECK(doc && status == 200, "a call once the others ended: their slots given back: %d %s", status,
+              doc ? "" : why);
+        free(doc);
+        /* The refused call cost the package nothing: four answered, so six of its ten are left. */
+        int left = 0;
+        for (int i = 0; i < 20; i++) {
+            doc = extpkg_call_json("org.example.pagea", "GET", "/state", NULL, &status, why, sizeof(why));
+            int answered = doc && status == 200;
+            free(doc);
+            if (!answered)
+                break;
+            left++;
+        }
+        CHECK(left == (int)EXTPKG_PAGE_BURST - 4 && status == 429,
+              "a call refused for the calls in flight is not charged: %d left of the budget, then %d", left, status);
+        unlink(count);
+        unlink(release);
+        unlink(relays);
+    }
+    {
+        /* One package's budget, on the fake clock: EXTPKG_PAGE_BURST calls,
+         * then 429 with the host not run; another package's is its own; time
+         * gives the budget back at EXTPKG_PAGE_RATE a second. */
+        double was = clock_s;
+        int ok = 0;
+        host_says("echo '{\"ok\": true, \"id\": \"x\", \"status\": 200, \"body\": {}}'");
+        doc = extpkg_settings_json("org.example.budget2", NULL, &status, why, sizeof(why));
+        int other = doc && status == 200;
+        free(doc);
+        for (int i = 0; i < (int)EXTPKG_PAGE_BURST; i++) {
+            doc = extpkg_call_json("org.example.budget", "GET", "/state", NULL, &status, why, sizeof(why));
+            ok += doc && status == 200;
+            free(doc);
+        }
+        unlink(args_file);
+        doc = extpkg_call_json("org.example.budget", "GET", "/state", NULL, &status, why, sizeof(why));
+        CHECK(ok == (int)EXTPKG_PAGE_BURST && !doc && status == 429 && !ran()[0],
+              "a page past its budget of %.0f calls: %d answered, then %d, ran [%s]", EXTPKG_PAGE_BURST, ok, status,
+              ran());
+        free(doc);
+        doc = extpkg_settings_json("org.example.budget2", NULL, &status, why, sizeof(why));
+        CHECK(other && doc && status == 200, "another package's page has a budget of its own: %d, then %d %s", other,
+              status, doc ? "" : why);
+        free(doc);
+        clock_s += 1.5 / EXTPKG_PAGE_RATE;      /* one call and a half back */
+        doc = extpkg_call_json("org.example.budget", "GET", "/state", NULL, &status, why, sizeof(why));
+        int back = doc && status == 200;
+        free(doc);
+        doc = extpkg_call_json("org.example.budget", "GET", "/state", NULL, &status, why, sizeof(why));
+        CHECK(back && !doc && status == 429, "1.5/%.0f s gives one call back, and only one: %d, then %d",
+              EXTPKG_PAGE_RATE, back, status);
+        free(doc);
+        /* A long quiet gives back the whole budget and no more. */
+        clock_s += 100.0;
+        ok = 0;
+        for (int i = 0; i < (int)EXTPKG_PAGE_BURST; i++) {
+            doc = extpkg_call_json("org.example.budget", "GET", "/state", NULL, &status, why, sizeof(why));
+            ok += doc && status == 200;
+            free(doc);
+        }
+        doc = extpkg_call_json("org.example.budget", "GET", "/state", NULL, &status, why, sizeof(why));
+        CHECK(ok == (int)EXTPKG_PAGE_BURST && !doc && status == 429, "after 100 s quiet: %d answered, then %d", ok, status);
+        free(doc);
+        clock_s = was;
+    }
+    {
+        /* A call the host fails (it could not be run: exit 127) gives its slots back: more
+         * failures than there are slots, and a page's call still runs. */
+        int failed = 0;
+        host_says("exit 127");
+        for (int i = 0; i < EXTPKG_PAGE_INFLIGHT + 2; i++) {
+            doc = extpkg_call_json("org.example.failing", "GET", "/state", NULL, &status, why, sizeof(why));
+            failed += !doc && status == 502;
+            free(doc);
+        }
+        host_says("echo '{\"ok\": true, \"id\": \"x\", \"status\": 200, \"body\": {}}'");
+        doc = extpkg_call_json("org.example.afterfail", "GET", "/state", NULL, &status, why, sizeof(why));
+        CHECK(failed == EXTPKG_PAGE_INFLIGHT + 2 && doc && status == 200,
+              "calls the host failed give their slots back: %d of %d failed as 502, then %d %s", failed,
+              EXTPKG_PAGE_INFLIGHT + 2, status, doc ? "" : why);
+        free(doc);
+    }
+    {
+        /* The table of packages (EXTPKG_PAGE_IDS). A long quiet leaves every entry free for
+         * another package. One package's call is held in flight with its budget whole again;
+         * the others have spent from theirs. A new package then finds no entry it may take
+         * (the busy one is not taken, nor any other package's): 503, the host not run. Once
+         * the held call ends and the clock moves on, it is admitted. */
+        char count[320], release[320], body[1400], id[40];
+        double was = clock_s;
+        snprintf(count, sizeof(count), "%s/table.count", dir);
+        snprintf(release, sizeof(release), "%s/table.release", dir);
+        unlink(count);
+        unlink(release);
+        snprintf(body, sizeof(body),
+                 "if [ \"$2\" = org.example.fill0 ]; then echo run >> %s\n"
+                 "  i=0; while [ ! -f %s ] && [ $i -lt 2000 ]; do sleep 0.01; i=$((i+1)); done; fi\n"
+                 "echo '{\"ok\": true, \"id\": \"x\", \"status\": 200, \"body\": {}}'",
+                 count, release);
+        host_says(body);
+        clock_s += 100.0;
+        page_call_t held = { "org.example.fill0", 0, NULL };
+        pthread_t th;
+        pthread_create(&th, NULL, page_call, &held);
+        int up = wait_lines(count, 1), filled = 0;
+        for (int round = 0; round < 2; round++) {
+            if (round)
+                clock_s += 2.0;             /* every budget whole again, the held one's too */
+            for (int i = 1; i < EXTPKG_PAGE_IDS; i++) {
+                snprintf(id, sizeof(id), "org.example.fill%d", i);
+                doc = extpkg_call_json(id, "GET", "/state", NULL, &status, why, sizeof(why));
+                filled += doc && status == 200;
+                free(doc);
+            }
+        }
+        unlink(args_file);
+        doc = extpkg_call_json("org.example.newcomer", "GET", "/state", NULL, &status, why, sizeof(why));
+        CHECK(up && filled == 2 * (EXTPKG_PAGE_IDS - 1) && !doc && status == 503 && !ran()[0],
+              "a new package with the table full: %d of %d filled, then %d, ran [%s]", filled,
+              2 * (EXTPKG_PAGE_IDS - 1), status, ran());
+        free(doc);
+        write_file(release, "", 0644);
+        pthread_join(th, NULL);
+        free(held.doc);
+        clock_s += 2.0;
+        doc = extpkg_call_json("org.example.newcomer", "GET", "/state", NULL, &status, why, sizeof(why));
+        CHECK(doc && status == 200, "a new package once an entry is free: %d %s", status, doc ? "" : why);
+        free(doc);
+        unlink(count);
+        unlink(release);
+        clock_s = was;
+    }
 
     /* A destination the operator names: exactly the host's command, the
      * form held before it runs, the host's refusal in its words. */
