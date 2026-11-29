@@ -1,6 +1,6 @@
 # Privacy
 
-Revision: 5 (2026-09-26)
+Revision: 6 (2026-11-29)
 
 This document says what the machine sends, what it keeps, and who can see it. Tick the box when you have read it.
 
@@ -24,7 +24,7 @@ The machine has two cameras. One is in the lid and looks down at the bed. One is
 
 The lid camera captures nothing while the lid is open. This covers the live view, snapshots, and every image the Glowforge service asks for. The reason is where the lid camera points. When you raise the lid, the lid camera faces the room. A closed lid is the condition for a lid camera image to exist.
 
-The head camera points straight down at the bed, so it sees the material and the bed even with the lid open. With the lid open, the panel can still use it, and so can an extension package that has the head camera permission. The alignment tool uses this so you can place material while you watch where the laser will hit. The Glowforge service cannot: in cloud mode, the head camera captures nothing for the service while the lid is open.
+The head camera points straight down at the bed, so it sees the material and the bed even with the lid open. With the lid open, it still answers your login, and an extension package that has the head camera permission. The panel itself shows only the lid camera; the head camera is shown by an extension package's page, such as the alignment tool, which uses it so you can place material while you watch where the laser will hit. The Glowforge service cannot: in cloud mode, the head camera captures nothing for the service while the lid is open.
 
 On the ordinary path the machine reads a frame from the camera, encodes it, sends it, and frees it. It does not write an image file.
 
@@ -42,7 +42,7 @@ Before you accept the warning, open `http://<the-machine>/cert` on the same netw
 
 The panel login is the username and password you set during setup. There is no default password. The panel password, and everything you change, travel encrypted on your network.
 
-The status view and the camera views are different. Any device on your network can read them unless you close the open-read setting. That setting has no control on the panel. It is `panel_open_reads`, on by default. Turning it off closes every read route, not only status and cameras: settings, mode, cooling, the wizards, the documents, the licenses, and the rest. Set it through the settings interface.
+The status view and the camera views are different. Any device on your network can read them unless you close the open-read setting. That setting has no control on the panel. It is `panel_open_reads`, on by default. Turning it off closes every read route, not only status and cameras: settings, mode, cooling, the wizards, the documents, the licenses, and the rest. The certificate page and its download (`/cert`, `/cert.pem`) stay open, so you can always check the fingerprint. Set it through the settings interface.
 
 The panel also shows a camera key. A program that has the key can read without a login, with the views open or closed, over the encrypted connection or over plain HTTP. The key opens every read route, not only the cameras and the status: the same list as the open-read setting. Treat the key as a secret. A key in a URL travels in the clear on your network and can land in a sender's log. You can make a new key at any time. Make a new key if the old one leaks.
 

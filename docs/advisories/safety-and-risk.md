@@ -1,6 +1,6 @@
 # Safety and risk
 
-Revision: 1 (2026-09-06)
+Revision: 2 (2026-11-29)
 
 Read this document before you use the machine. It is short on purpose. Anyone who runs a job must have read it. Keep these rules posted at the machine. At the end, type "I UNDERSTAND" and press the button on the machine.
 
@@ -18,13 +18,13 @@ The fumes from cut material are toxic. Many of them are also flammable. Some mat
 
 ## What protects you, and what does not
 
-The machine's own factory safeguards do the last-line work. The lid switches, the interlock plug on a Pro, and the big button are wired so the laser cannot fire with the lid open, and cannot fire at all until a person presses the button. ForgeFIRM keeps those factory safeguards as they are.
+The machine's own factory safeguards do the last-line work. The lid switches and the big button are wired so the laser cannot fire with the lid open, and cannot fire at all until a person presses the button. The interlock plug on a Pro is part of the hardware safety chain: its latch blocks the laser in hardware, and only a closed loop can clear it. When the loop opens, ForgeFIRM's kernel driver sets that latch. ForgeFIRM keeps every one of those.
 
 The enclosure and the lid glass are your eye protection only while they are closed and undamaged. A Basic or Plus with an intact case and lid is a closed enclosure. A Pro has a pass-through. When that slot is open, the enclosure is not closed. Local rules may treat that as a different class of laser product.
 
-The button press is also your consent in software. ForgeFIRM waits for your press before the first cut of a job. One press covers the job until the program ends, or until about a minute of idle with the beam off. That wait is a setting. A second job that starts inside the wait can run on the same press. After the wait, the laser locks again and asks for the press again.
+The button press is also your consent in software. ForgeFIRM waits for your press before the first cut of a job. One press covers one job. In GRBL mode, a job that ends without `M2` or `M30` leaves the laser armed while the machine rests, for `laser_disarm_s` (60 s by default), and a job you send in that time fires on the same press. A long pause or an idle wait locks the laser again, and the next cut asks for the press again.
 
-ForgeFIRM adds its own checks on top of those factory safeguards. It holds or locks for fire, a head crash, a fan that is not running as commanded, coolant that is too hot or not moving, and a control program that goes silent or dies. An airflow hold and a serious coolant hold do not resume. Reset that job. Some other holds can clear and resume. Opening the lid stops the beam at once. By default the job ends. A setting on the GRBL tab can hold the job instead and let it resume after the lid closes. The button is still required before the beam returns.
+ForgeFIRM adds its own checks on top of those factory safeguards. It holds or locks for fire, a head crash, a fan that is not running as commanded, coolant that is too warm or too cold, and a control program that goes silent or dies. Nothing checks that the coolant is flowing: make sure the pump runs before you cut. An airflow hold and a serious coolant hold do not resume. Reset that job. Some other holds can clear and resume. Opening the lid stops the beam at once. By default the job ends. A setting on the GRBL tab can hold the job instead and let it resume after the lid closes. The button is still required before the beam returns.
 
 The software checks are software. They are help, not a guarantee. The fire watch catches a developed fire, not a small flame. It is not a fire alarm. A hold can fail to happen. After a fault, the machine's idea of the head position can be wrong.
 
@@ -45,8 +45,8 @@ You are the safeguard that must work. Nothing in the machine replaces a person w
 
 - Never defeat a lid switch or the interlock plug. Never run with a cover off. Never change the safety wiring on the control board. Do not run if the lid glass or the case is damaged or modified.
 - Do not place magnets near the lid. They can fool a lid switch.
-- Never tape, wedge, or wire the button. The press is your consent, once per job.
-- Do not turn a cooling safeguard off unless you understand what you give up. The settings that can do it say so. They show a flagged value and a banner on the Status tab. They write a line in the log at every job start. No setting can turn off the factory lid, interlock, or button protections.
+- Never tape, wedge, or wire the button. The press is your consent for a job.
+- Do not turn a cooling safeguard off unless you understand what you give up. The settings that can do it say so. They show a flagged value and a banner on the Status tab. They write a line in the log at every job start. No setting can turn off the lid, interlock, or button protections.
 - Do not change the lid setting so a job holds instead of ending unless you understand what you give up. The beam is still off with the lid open. The button is still required before it returns.
 - Do not work around an alarm or a hold without knowing its cause.
 - Run a build you can match to the published source. A sold image is the seller's build, not this one.
