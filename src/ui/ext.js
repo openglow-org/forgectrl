@@ -80,7 +80,17 @@ function extStateOf(j, p) {
     i;
   for (i = 0; i < list.length; i++) if (list[i].id === p.id) svc = list[i];
   if (!p.enabled) return 'turned off';
-  if (p.quarantined) return "<span class='b-bad'>set aside</span>: it kept ending. Turn it off and on to try it again.";
+  /* A quarantine says the host's own reason, which carries its remedy
+   * where the host has one (a quota's: clear the data); the host keeps
+   * no reason across its own restart, and then none is shown. */
+  if (p.quarantined) {
+    var why = svc && svc.state === 'quarantined' ? (svc.reason || '').replace(/^quarantined(: )?/, '') : '';
+    return (
+      "<span class='b-bad'>set aside</span>" +
+      (why ? ': ' + esc(why) + '.' : '.') +
+      ' Turn it off and on to try it again.'
+    );
+  }
   if (!j.enabled) return 'not running: extensions are off';
   if (!j.host || !j.host.running) return "<span class='b-bad'>not running</span>: the extension host is not running";
   if (!svc) return 'installed';
@@ -479,15 +489,6 @@ function extBridgeReply(win, rid, ok, value) {
   }
 }
 
-function extDestinations(p) {
-  var caps = (p.package || {}).capabilities || [],
-    out = [],
-    i;
-  for (i = 0; i < caps.length; i++) if (caps[i].indexOf('net.outbound:') === 0) out.push(caps[i].slice(13));
-  if (caps.indexOf('net.outbound.operator') >= 0) out = out.concat(p.destinations || []);
-  return out;
-}
-
 /* ---- a camera's video, for a page ----
  *
  * A frame can fetch nothing, so the panel fetches the camera's stream
@@ -594,8 +595,9 @@ function extBridgeCall(id, call, args) {
            * API socket gives a service at GET /v0/self. */
           capabilities: list[i].effective || [],
           /* Where its service may connect, its manifest's and then the
-           * places the operator named: GET /v0/self's list too. */
-          destinations: extDestinations(list[i]),
+           * places the operator named, capped as its start caps them: the
+           * host's own list, the one GET /v0/self serves. */
+          destinations: list[i].reach || [],
           /* The panel's display units, so a page shows lengths as the
            * panel does; every value it exchanges stays in millimeters. */
           units: isImp() ? 'imperial' : 'metric'

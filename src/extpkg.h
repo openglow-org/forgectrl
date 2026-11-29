@@ -28,7 +28,17 @@
 #define EXTPKG_PHRASE           "I UNDERSTAND"
 #define EXTPKG_GRANTS_MAX       8
 #define EXTPKG_KEY_MAX          4096            /* a public key as fwup writes it, with room to spare */
-#define EXTPKG_OUT_MAX          (256 * 1024)
+/* The most the host's command line may answer. Its largest answer is a
+ * package's page: at most EXTPKG_PAGE_MAX bytes (forgeext's EXT_UI_MAX,
+ * which tools/ffx takes too), sent as one JSON string, where a control
+ * character is six bytes: 3 MiB at worst, and the bound is that and
+ * 1 MiB more. The catalog's answer (an index of at most 1 MiB as
+ * fetched, judged and indented by the host) is carried while that form
+ * stays under the bound. The buffer grows as the answer arrives, so a
+ * short answer holds little. */
+#define EXTPKG_PAGE_MAX         (512 * 1024)
+#define EXTPKG_OUT_MAX          (6 * EXTPKG_PAGE_MAX + 1024 * 1024)
+#define EXTPKG_OUT_FIRST        (64 * 1024)     /* the buffer's first size */
 #define EXTPKG_TIMEOUT_S        60
 
 /* The environment a child of the package routes (the extension host, the

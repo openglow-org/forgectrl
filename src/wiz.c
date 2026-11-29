@@ -1263,8 +1263,11 @@ int cb_wiz_cloud(const struct _u_request *req, struct _u_response *res, void *ud
             json_decref(result);
             return reply_error(res, 400, err);
         }
-        /* The record never holds the cloud password. */
+        /* The record never holds the cloud identity an owner typed: not
+         * the password, and not the serial number. Both stay in the
+         * settings alone. */
         json_object_del(applied, "gf_password");
+        json_object_del(applied, "gf_serial");
         json_object_set_new(result, "enabled", json_true());
         json_object_set_new(result, "signin", json_string("not tested"));
     } else {

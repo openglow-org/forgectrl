@@ -100,8 +100,8 @@ static int spawn(const char *prog, const char *const argv_in[], char **out, int 
         _exit(127);
     }
     close(pfd[1]);
-    char *buf = malloc(EXTPKG_OUT_MAX + 1);
-    size_t len = 0;
+    size_t cap = EXTPKG_OUT_FIRST, len = 0;
+    char *buf = malloc(cap + 1);
     int bad = buf == NULL;
     double end = mono() + timeout_s;
     while (!bad) {
@@ -111,7 +111,18 @@ static int spawn(const char *prog, const char *const argv_in[], char **out, int 
             bad = 1;
             break;
         }
-        ssize_t got = read(pfd[0], buf + len, EXTPKG_OUT_MAX - len);
+        if (len == cap) {
+            /* Full: twice the room, to the bound at most. */
+            size_t more = cap * 2 < EXTPKG_OUT_MAX ? cap * 2 : EXTPKG_OUT_MAX;
+            char *nb = realloc(buf, more + 1);
+            if (!nb) {
+                bad = 1;
+                break;
+            }
+            buf = nb;
+            cap = more;
+        }
+        ssize_t got = read(pfd[0], buf + len, cap - len);
         if (got < 0 && errno == EINTR)
             continue;
         if (got <= 0)

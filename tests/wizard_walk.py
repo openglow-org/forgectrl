@@ -103,7 +103,8 @@ job goes marked the same way, and its job's abort names the package
 (id=<id>), so it ends that package's own job alone. The
 extension list's poll asks nothing from a hidden tab unless a background
 page runs, asks at once when the tab shows, and backs off after answers
-that failed, to a minute apart at most, until one answers. The hold
+that failed, to a minute apart at most, until one answers. A package
+the host set aside shows the host's reason on its card, as text. The hold
 dialog's OK sends nothing on a ready 3 s old by either clock or on none;
 a tab back in view, a focused window and a page shown again check its
 ready at once, and the first frames after a wake that brings no event
@@ -886,6 +887,32 @@ if (PLAN.diag) STEPS = STEPS.concat([
         pw.extTabTimer = null;
         pw.extPollKeep(); });                 /* its own timer again, as the page had it */
   }],
+  /* A package the host set aside shows the host's own reason on its card,
+   * a quota's with its remedy, and no words of another cause; a reason
+   * that carries markup is shown as text. */
+  ['a package the host set aside shows the reason the host gives', function () {
+    if (!PLAN.mock) return Promise.resolve();
+    var why = 'its data directory holds 20 MiB and it may hold 16: remove the package, or clear its data and enable it again',
+      why2 = 'its data directory could not be measured (<b id=pkgmark>x</b> is deeper than the 16 directories the host measures)';
+    function card() { return q('#extpkgs') ? q('#extpkgs').textContent : ''; }
+    return walkMock('ext_aside=' + encodeURIComponent(why))
+      .then(function () {
+        w().loadExt();
+        return until('the reason on the card', function () { return card().indexOf('set aside: ' + why + '.') >= 0; }, 5000); })
+      .then(function () {
+        if (/kept ending/.test(card())) throw new Error('the card names another cause: ' + card());
+        /* A reason can carry a name from the package's own data directory:
+         * it is shown as text, never as markup. */
+        return walkMock('ext_aside=' + encodeURIComponent(why2)); })
+      .then(function () {
+        w().loadExt();
+        return until('the marked-up reason on the card', function () { return card().indexOf('<b id=pkgmark>x</b>') >= 0; }, 5000); })
+      .then(function () {
+        if (d().getElementById('pkgmark')) throw new Error('a reason the host gave became markup on the card');
+        return walkMock('ext_aside='); })
+      .then(function () {
+        w().loadExt();
+        return until('the package back', function () { return card().indexOf('set aside') < 0; }, 5000); }); }],
   ['an archive the release key did not sign asks through the hold dialog, which says once the press is read, and OK installs it with confirm_unsigned=1', function () {
     var opened = false;
     el('#holdmodal').addEventListener('shown.bs.modal', function () { opened = true; });
@@ -1677,6 +1704,18 @@ class Walk(devserver.Handler):
                         Walk.ext_polls = 0
                     if "ext_fail" in q:
                         Walk.ext_fail = q["ext_fail"] == "1"
+                    if "ext_aside" in q:
+                        # The badge reader set aside by the host for this reason, with extensions on (the host
+                        # running); empty lets it out and puts the switch back.
+                        if q["ext_aside"]:
+                            Walk.ext_was = Walk.mock.settings.get("ext_enabled", "0")
+                            Walk.mock.settings["ext_enabled"] = "1"
+                        else:
+                            Walk.mock.settings["ext_enabled"] = getattr(Walk, "ext_was", "0")
+                        for pk in Walk.mock.ext_packages:
+                            if pk["id"] == "org.example.badge":
+                                pk["quarantined"] = bool(q["ext_aside"])
+                                pk["_aside"] = q["ext_aside"]
                     if q.get("stepper_fault") == "1":
                         Walk.mock.stepper_fault = True
                         Walk.mock.controller = "motion-fault"

@@ -13,7 +13,9 @@
  * carries the host's own status only while that host is alive, and its
  * two lists are read once per EXTPKG_STATUS_CACHE_S unless a command ran
  * through the host since, kept only when both answered, a read made while
- * a command runs answered afresh and not kept past its end, a page's
+ * a command runs answered afresh and not kept past its end, a page at the
+ * host's size limit relayed whole however JSON escapes it and an answer
+ * past the relay's bound refused, a page's
  * call to its service is held to its form before the host runs; an install
  * of the archive that was shown or of none (the digest the install names,
  * held to forgectrl's own inspect and handed to the host for its read), its
@@ -637,6 +639,38 @@ int main(void)
     doc = extpkg_ui_json("org.example.notify", &status, why, sizeof(why));
     CHECK(!doc && status == 502, "a page from a host that gives no JSON: %d %s", status, why);
     free(doc);
+    /* A page at the host's limit, every byte a control character, which
+     * JSON sends as six: the relay carries the whole page. An answer past
+     * the relay's bound is no answer (502), however well formed. */
+    {
+        char big_path[340];
+        snprintf(big_path, sizeof(big_path), "%s/page.json", dir);
+        static const char head[] = "{\"ok\": true, \"id\": \"org.example.notify\", \"html\": \"";
+        for (int over = 0; over < 2; over++) {
+            size_t n = over ? EXTPKG_OUT_MAX : EXTPKG_PAGE_MAX;
+            FILE *f = fopen(big_path, "w");
+            fputs(head, f);
+            for (size_t k = 0; k < n; k++)
+                fputs(over ? "a" : "\\u0001", f);
+            fputs("\"}\n", f);
+            fclose(f);
+            char cmd[400];
+            snprintf(cmd, sizeof(cmd), "cat %s", big_path);
+            host_says(cmd);
+            doc = extpkg_ui_json("org.example.notify", &status, why, sizeof(why));
+            json_t *pj = doc ? json_loads(doc, 0, NULL) : NULL;
+            size_t got = json_string_length(json_object_get(pj, "html"));
+            if (!over)
+                CHECK(doc && status == 200 && got == EXTPKG_PAGE_MAX,
+                      "a page at the host's limit, escaped to six bytes a byte, is relayed whole: %d, %zu bytes (%s)",
+                      status, got, doc ? "an answer" : why);
+            else
+                CHECK(!doc && status == 502, "an answer past the relay's bound is 502: %d, %zu bytes", status, got);
+            json_decref(pj);
+            free(doc);
+        }
+        unlink(big_path);
+    }
     host_says("echo '{\"ok\": true}'");
     doc = extpkg_ui_json("org.example;reboot", &status, why, sizeof(why));
     CHECK(!doc && status == 400 && !ran()[0], "the page of an id that is none: %d, ran [%s]", status, ran());

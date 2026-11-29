@@ -2051,15 +2051,21 @@ class Mock:
 
     def ext_status_reply(self):
         on = self.settings.get('ext_enabled') == '1'
-        services = [{'id': p['id'], 'state': 'running', 'account': p['account'], 'pid': 2000 + i, 'frozen': False,
-                     'job_limited': False, 'healthy': True, 'reason': '', **({'hold': p['hold']} if 'hold' in p else {})}
-                    for i, p in enumerate(self.ext_packages) if on and p['enabled'] and not p['quarantined']]
+        # A quarantined service stays in the host's list, with the reason it was set aside in ('quarantined' alone
+        # once the host has restarted, as its state keeps no reason).
+        services = [{'id': p['id'], 'state': 'quarantined' if p['quarantined'] else 'running', 'account': p['account'],
+                     'pid': 0 if p['quarantined'] else 2000 + i, 'frozen': False, 'job_limited': False,
+                     'healthy': not p['quarantined'],
+                     'reason': p.get('_aside', 'quarantined') if p['quarantined'] else '',
+                     **({'hold': p['hold']} if 'hold' in p else {})}
+                    for i, p in enumerate(self.ext_packages) if on and p['enabled']]
         return {'enabled': on, 'safe_mode': False,
                 'keys': [{'name': n, 'key': k} for n, k in sorted(self.ext_keys.items())],
                 'host': {'running': True, 'pid': 477, 'enabled': on, 'armed': False, 'not_ready': '',
                          'off_reason': '' if on else 'extensions are off (ext_enabled)', 'services': services},
                 'packages': [dict({k: v for k, v in p.items() if not k.startswith('_')},
                                   effective=self.ext_effective(p), destinations=list(p.get('destinations', [])),
+                                  reach=self.ext_reach(p),
                                   withdrawn=self.ext_withdrawn(p))
                              for p in self.ext_packages]}
 
@@ -2192,6 +2198,18 @@ class Mock:
         no grant, and those the operator granted, in the manifest's order. The panel's bridge decides on this."""
         return [c for c in p['package'].get('capabilities', [])
                 if c not in self.EXT_NEEDS_GRANT or c in p.get('grants', [])]
+
+    def ext_reach(self, p):
+        """Where its service may connect, as the host's list reports it (forgeext's ext_reach): the manifest's
+        destinations, then the operator's when it asks for them, at most EXT_DESTS_MAX in all. A package the mock
+        was given a list for keeps that one."""
+        if 'reach' in p:
+            return list(p['reach'])
+        caps = p['package'].get('capabilities', [])
+        out = [c[13:] for c in caps if c.startswith('net.outbound:')]
+        if 'net.outbound.operator' in caps:
+            out += p.get('destinations', [])
+        return out[:self.EXT_DESTS_MAX]
 
     call_port = 0               # --call-port: where an author's own service answers its page
     EXT_DESTS_MAX = 15          # forgeext's: the manifest's and the operator's together

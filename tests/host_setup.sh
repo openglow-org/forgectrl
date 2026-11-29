@@ -20,6 +20,8 @@
 #     route, and turning extensions on over it through the settings
 #   cloud mode off: the built-in's roles, and every way of pointing at
 #     the cloud refused while it is off
+#   the Cloud step with a typed identity: the settings take it, and the
+#     record holds neither its serial number nor its password
 #   the checks, driven as the page drives them (start, the status
 #     polled, each prompt answered), on scripted readings:
 #     sensors: a judge that fails ends the check with no result and no
@@ -1706,6 +1708,15 @@ expect 200 "$(post /wiz/preferences "$TOKEN" -d ui_units=metric)" "POST /wiz/pre
 held_next "setup required: machine, cloud"
 expect 200 "$(post /wiz/machine "$TOKEN" -d model=basic -d tec=0)" "POST /wiz/machine is 200"
 held_next "setup required: cloud"
+# The Cloud step with a typed identity: the settings take it, and the
+# record (what GET /wiz/record, its download and the printable summary
+# serve) holds neither its serial number nor its password.
+GFPW=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
+expect 200 "$(post /wiz/cloud "$TOKEN" -d enabled=1 --data-urlencode "phrase=I UNDERSTAND" -d homing_mode=none \
+              -d gf_serial=987654321012 -d "gf_password=$GFPW")" "POST /wiz/cloud with a typed identity is 200"
+curl -s -o "$T/record.json" -H "X-ForgeFIRM-Token: $TOKEN" "$URL/wiz/record"
+expect '987654321012|0|0' "$(setting gf_serial)|$(grep -c 987654321012 "$T/record.json")|$(grep -c "$GFPW" "$T/record.json")" \
+    "the settings hold the typed serial, and the record holds neither it nor the password"
 expect 200 "$(post /wiz/cloud "$TOKEN" -d enabled=0)" "POST /wiz/cloud is 200"
 held_next "the intake fans are not counted"
 OLD=$(ctl_pid)

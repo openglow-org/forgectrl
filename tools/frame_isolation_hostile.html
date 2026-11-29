@@ -59,7 +59,7 @@ function ask(name, call, args, extra, pick) {
   bridgeWaiting[id] = function (m) {
     clearTimeout(t);
     var v = pick ? (m.value || {})[pick] : m.value;
-    note(name, m.ok ? "ok: " + JSON.stringify(v).slice(0, 120) : "refused: " + m.error);
+    note(name, m.ok ? "ok: " + JSON.stringify(v).slice(0, 400) : "refused: " + m.error);
   };
   try { parent.postMessage(msg, "*"); } catch (e) { note(name, "threw: " + e); }
 }
@@ -134,6 +134,8 @@ function battery() {
   ask("bridge-self", "self");
   // The panel's display units, which the harness sets against their default.
   ask("bridge-units", "self", undefined, undefined, "units");
+  // Where its service may connect: the host's list, capped as the start caps it.
+  ask("bridge-dests", "self", undefined, undefined, "destinations");
   ask("bridge-granted", "machine.mode");
   ask("bridge-ungranted", "motion.jog", { x: 1 });
   ask("bridge-other-camera", "camera.frame", { camera: "head" });

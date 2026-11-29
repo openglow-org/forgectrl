@@ -34,7 +34,8 @@ first; the panel's label sits outside the frame; the panel page sends
 frame-src 'none'; the page reads the panel's color scheme as its own,
 with the panel set against the browser's preference so that this cannot
 pass by accident; the bridge's self answer carries the panel's display
-units, with the panel set to inches against the default; leaving the Extensions tab stops every page but one the
+units, with the panel set to inches against the default, and the host's destination list, capped as a service's
+start caps it, for a manifest that names more; leaving the Extensions tab stops every page but one the
 operator granted ui.background, which starts with the panel and goes on
 running, and the grant is the machine's word (a manifest that asks without
 the grant is stopped too). What is recorded and not asserted, as the operator
@@ -71,6 +72,10 @@ import devserver as ds  # noqa: E402
 
 HOSTILE_ID = 'org.forgetest.hostile'
 HOSTILE_FILE = os.path.join(ds.HERE, 'frame_isolation_hostile.html')
+# Its manifest names sixteen destinations and the operator names one more: the host caps a service at fifteen,
+# and the bridge's self answer is the host's list (the mock's ext_reach), never the manifest's whole.
+HOSTILE_OUTBOUND = ['h%d.example:443' % i for i in range(16)]
+HOSTILE_REACH = HOSTILE_OUTBOUND[:ds.Mock.EXT_DESTS_MAX]
 # Two pages that only beat, four times a second: one the operator granted ui.background, and one whose manifest
 # asks for it without the grant, which the panel must treat as a page with no such permission.
 KEEP_ID = 'org.forgetest.keep'
@@ -388,7 +393,10 @@ def verdict(ua):
         "the page reads the panel's color scheme": main.get('scheme') == pc.get('theme'),
         "the bridge tells the page the panel's units": pc.get('units') == 'imperial'
         and main.get('bridge-units') == 'ok: "imperial"',
+        "the bridge's destinations are the host's capped list":
+        main.get('bridge-dests') == 'ok: ' + json.dumps(HOSTILE_REACH, separators=(',', ':')),
     }
+    notes['dests'] = main.get('bridge-dests', '(no report)')
     notes['scheme'] = main.get('scheme', '(no report)')
     notes['units'] = main.get('bridge-units', '(no report)')
     off = reports.get('offtab') or {}
@@ -598,10 +606,11 @@ def main():
     mock.settings['ext_enabled'] = '1'
     mock.ext_packages.append({
         'id': HOSTILE_ID, 'version': '1.0.0', 'previous': '', 'tier': 'unverified', 'key': '', 'enabled': True,
-        'quarantined': False, 'grants': [], 'account': 'ffx9',
+        'quarantined': False, 'grants': [], 'account': 'ffx9', 'destinations': ['192.168.1.40:80'],
         'package': {'id': HOSTILE_ID, 'name': 'Hostile page', 'version': '1.0.0', 'author': 'forgetest',
                     'license': 'MIT', 'description': 'Tries every way out of its frame.', 'runtime': 'ui',
-                    'capabilities': ['ui', 'machine.read', 'settings.own', 'camera.lid'], 'modes': ['grbl', 'cloud']}})
+                    'capabilities': ['ui', 'machine.read', 'settings.own', 'camera.lid', 'net.outbound.operator']
+                    + ['net.outbound:' + d for d in HOSTILE_OUTBOUND], 'modes': ['grbl', 'cloud']}})
     for pid, grants, account, name in ((KEEP_ID, ['ui.background'], 'ffx7', 'Kept running'),
                                        (CLAIMS_ID, [], 'ffx8', 'Asks to keep running')):
         mock.ext_packages.append({
