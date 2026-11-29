@@ -67,10 +67,12 @@ static void append(char *buf, size_t size, size_t *off, const char *fmt, ...)
 }
 
 #define HOMED_ANCHOR   "/run/grblhal.homed"
-/* The Glowforge web-service version summary the cloud client (gfcloud /
- * gfhome) records on connect: the latest factory firmware the service
- * advertises and the version this ForgeFIRM release was tested against.
- * Same path as FACTORY_FIRMWARE.STATUS_FILE in gfhome.conf. */
+/* The Glowforge web-service version summary that gfutilities'
+ * firmware_check records: at gfcloud's service connect while
+ * FACTORY_FIRMWARE.CHECK is on, and when the service sends an update_check
+ * action (to gfcloud or to gfhome). It holds the latest factory firmware
+ * the service advertises and the version this ForgeFIRM release was tested
+ * against. Same path as FACTORY_FIRMWARE.STATUS_FILE in gfhome.conf. */
 #define GF_LATEST_FILE "/data/forgefirm/gf-latest.json"
 
 /* Kernel step counters -> millimeters (factory-derived constants: 0.15 mm

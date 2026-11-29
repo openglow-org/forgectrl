@@ -42,13 +42,16 @@ cmake --build build
 `holds_wire_test` is built; without it the configure leaves that test
 out. Then run the host tests as `.github/workflows/build.yml` runs them:
 `ctest --test-dir build` for every test binary (`fflog_e2e_test` runs
-inside `tests/fflog_e2e.sh`), the bundled scripts' parse, the first-run
-page walk, the logging path, `tests/host_start.sh`, the other `host_*.sh`
-scripts on the image's ulfius, and the route table.
+inside `tests/fflog_e2e.sh`), the bundled scripts' parse
+(`tools/check_ui_js.py --embed`), the first-run page walk, the package
+frame's isolation, the logging path, `tests/host_start.sh`,
+`tests/host_init.sh`, the other `host_*.sh` scripts on the image's ulfius,
+the route table, and the sensors log reader (`tests/senslog_read_test.py`).
 [AGENTS.md](AGENTS.md) lists each with its invocation, and the Test page
 of the site says what each proves. A warning is a failure.
 
-It builds with CMake and links against ulfius, libjpeg and zlib. The target
+It builds with CMake and links against ulfius, libmicrohttpd, jansson,
+GnuTLS, libcrypt, libjpeg and zlib. The target
 needs Linux with imx-media, the coda VPU driver, and v4l-utils (`media-ctl`
 and `v4l2-ctl`). The `meta-forgefirm` layer in the `forgefirm` repository
 carries the recipe, which also installs the sysvinit script from `init/`.

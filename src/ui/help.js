@@ -75,7 +75,7 @@ var HELP = {
     t: 'Homing',
     d: 'usage/homing/',
     p: [
-      'How the machine finds its origin. Glowforge web-service homing uses the cameras and the service, like stock firmware. Limit-switch homing is not available yet.'
+      'How the machine finds its origin. Glowforge web-service homing uses the cameras and the service, like stock firmware. By hand, you push the head against the gantry stops, and Set home here (or $H) sets X0 Y0 there, or at the offset you set. Limit-switch homing is not available yet.'
     ]
   },
   home_pos: {
@@ -145,7 +145,7 @@ var HELP = {
     t: 'Cooling protection',
     d: 'usage/cooling-and-fans/',
     p: [
-      'Blank fields use the built-in values (the placeholders), measured on a factory machine; changes apply from the next job. The bands are per-machine: after a pump or coolant change, run Diagnostics, Cooling system, to verify or re-measure them.',
+      'Blank fields use the built-in values (the placeholders), measured on a factory machine; changes apply from the next job. The bands are per-machine: a machine whose fans or loop read differently sets its own numbers. The Cooling system tool on the Setup tab calibrates the coolant offset, not these bands.',
       'Every gate accepts a wide range on purpose: each has a recommended band, a value outside it is flagged under the fields, and the far end of the range (a ceiling at its maximum, a check window or a floor of 0) turns that gate off. A machine with a gate off says so on the Status tab and in its log at every job start.'
     ]
   },

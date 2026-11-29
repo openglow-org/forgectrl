@@ -93,7 +93,7 @@ var DARK_TEXT = {
     'camera. You confirm each view. About one minute.',
   'cooling.aa-offset': 'The loop settles, then the air-assist fan is switched while the coolant ' +
     'sensors are read: the ground shift it causes becomes the offset. About six minutes; ' +
-    'the pump and the heater run, the motion controller stops.',
+    'the pump runs with the heater off, the motion controller stops.',
   'cloud.header': 'The machine starts in cloud mode. You place any small design in the ' +
     'Glowforge app and press Print there. The wizard takes the numbers the service sends ' +
     'for this machine, cancels the print before it arms, and returns to GRBL mode. Nothing ' +

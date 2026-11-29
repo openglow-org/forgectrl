@@ -42,10 +42,13 @@ warning is a failure.
 - `python3 -B tools/check_ui_js.py --embed build/ui`, with node on the PATH.
 - `python3 -B tests/wizard_walk.py build/ui`, with Google Chrome at a
   usual path such as `/usr/bin/google-chrome`.
+- `python3 -B tools/frame_isolation.py --headless --timeout 120`, with the
+  same Chrome.
 - `sudo sh tests/fflog_e2e.sh build <rsyslog.conf>`, with rsyslogd and the
   image's `rsyslog.conf` from a `forgefirm` checkout
   (`meta-forgefirm/recipes-extended/rsyslog/rsyslog/`).
 - `sh tests/host_start.sh build`, unprivileged.
+- `sh tests/host_init.sh`, unprivileged.
 - `sh tests/ulfius_image.sh <recipe dir> build/ulfius-image`: the image's
   ulfius, built from `meta-forgefirm/recipes-extended/ulfius` in that
   checkout. The other host scripts run on it, each as
@@ -74,8 +77,9 @@ The board binary is a cross-build, never a native one:
   compiled-in fallback when the engine is provably absent.
 - **Never poll the Grbl socket on TCP port 23 for machine state.** A
   connection there displaces the sender's session. Position comes from the
-  kernel step counters, anchored at the last completed homing. Controller
-  facts arrive as pushed state files under `/run/forgefirm`.
+  kernel step counters, anchored at the last completed homing
+  (`/run/grblhal.homed`). Controller facts arrive as pushed state files
+  under `/run/forgefirm`.
 - **Every safety, job and timeout decision runs on `CLOCK_MONOTONIC`.** The
   board has no real-time clock, and the wall clock steps by years across a
   cold boot. The wall clock is for display and log stamps only.

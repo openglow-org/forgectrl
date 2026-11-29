@@ -57,6 +57,13 @@ WORDS = {
     "motors.energized": lambda d: "the X and Y motors are energized",
     "lease.changed": lambda d: ("%s has the machine" % d["owner"] if d.get("owner")
                                 else "the machine is free"),
+    "button": lambda d: "the button is %s" % ("pressed" if d.get("pressed") else "let go"),
+    "update.available": lambda d: "release %s is available" % d.get("version", "?"),
+    "setup.flag": lambda d: ("the setup lets the controllers run" if d.get("gate_open")
+                             else "the setup holds the controllers (%s)" % d.get("reason", "?")),
+    "telemetry.tick": lambda d: "cooling %s (%s), coolant %s / %s C, %s, the lid %s" % (
+        d.get("phase", "?"), d.get("verdict", "?"), d.get("down_c", "?"), d.get("up_c", "?"),
+        d.get("state", "?"), d.get("lid", "?")),
 }
 # What is worth interrupting a person for.
 DEFAULT = ["job.arming", "job.paused", "job.resumed", "job.ended", "alarm", "homing.failed",
