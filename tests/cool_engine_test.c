@@ -6072,9 +6072,27 @@ int main(void)
     crash_src1 = crash_src2 = 0;
     open_session(&L);
     CHECK(crash_armed_fake && stops == 0, "the crash watch is armed with the session, no stop");
+    /* A kernel controlled ramp under way at the poll (a pause's stop, its
+     * backward run): the abort generator reads as the alert. */
+    put("cnc/ramp_age_ms", "0\n");
+    crash_src2 = 0x40 | 0x02;
+    run_tick(&L);
+    crash_src2 = 0;
+    CHECK(!strcmp(pub_verdict, "BUMP") && !crash_w.alarm && stops == 0 &&
+          get_long("cnc/stop") == 0 && get_long("cnc/laser_latch_cooling") == 0,
+          "the abort generator in a ramp's poll: BUMP, no CRASH, no stop, no latch hold, "
+          "the controller left running");
+    for (int i = 0; i < CRASH_CLEAR_TICKS; i++)
+        run_tick(&L);
+    CHECK(!crash_w.alert && strcmp(pub_verdict, "BUMP") != 0, "quiet polls release it");
+    if (attn_latched)
+        cool_attention_ack();
+    run_tick(&L);
+    /* The ramp's age cannot be read: the abort in full. */
+    unlink(GF_SYSFS "cnc/ramp_age_ms");
     crash_src2 = 0x40 | 0x02;                       /* IG2: the abort generator, X */
     run_tick(&L);
-    CHECK(!strcmp(pub_verdict, "CRASH"), "the abort generator: CRASH");
+    CHECK(!strcmp(pub_verdict, "CRASH"), "the abort generator, the ramp's age unreadable: CRASH");
     CHECK(stops == 1 && !strcmp(stop_why, "head crash signal"),
           "CRASH ends the controller through the hook, once, naming the signal");
     CHECK(stop_seen_stop == 1 && stop_seen_latch == 1,
@@ -6089,6 +6107,28 @@ int main(void)
     crash_src2 = 0;
     close_session(&L);
     CHECK(get_long("cnc/laser_latch_cooling") == 0, "the tier ended with its session: the hold released");
+    /* A ramp that ended 5 s before the poll is outside its interval and
+     * the 250 ms margin: the abort in full. Once on the arm's own poll,
+     * 20 s after the last session's last poll (the interval runs from the
+     * arm), once on the ninth poll of a session (it runs from the last
+     * poll, one tick). */
+    put("cnc/ramp_age_ms", "5000\n");
+    crash_src2 = 0x40 | 0x02;
+    open_session(&L);
+    crash_src2 = 0;
+    CHECK(!strcmp(pub_verdict, "CRASH"), "a ramp 5 s old at the arm's poll: CRASH");
+    close_session(&L);
+    open_session(&L);
+    for (int i = 0; i < 8; i++)
+        run_tick(&L);
+    CHECK(crash_armed_fake && !crash_w.alarm && !crash_w.alert,
+          "eight quiet polls with the old ramp: the watch armed, nothing raised");
+    crash_src2 = 0x40 | 0x02;
+    run_tick(&L);
+    crash_src2 = 0;
+    CHECK(!strcmp(pub_verdict, "CRASH"), "a ramp 5 s old at a poll one tick after the last: CRASH");
+    close_session(&L);
+    unlink(GF_SYSFS "cnc/ramp_age_ms");
     fail_tier_pair(&L, 0);
     fail_tier_pair(&L, 1);
 

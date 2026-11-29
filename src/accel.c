@@ -16,12 +16,21 @@
 
 crash_event_t crash_tick(crash_watch_t *w, unsigned src1, unsigned src2)
 {
+    return crash_tick_ramp(w, src1, src2, 0);
+}
+
+crash_event_t crash_tick_ramp(crash_watch_t *w, unsigned src1, unsigned src2,
+                              int in_ramp)
+{
     if (w->alarm)
         return CrashEv_None;
     if (src2 & CRASH_SRC_IA) {
-        w->alarm = 1;
-        w->axes = src2 & (CRASH_SRC_XH | CRASH_SRC_YH);
-        return CrashEv_Alarm;
+        if (!in_ramp) {
+            w->alarm = 1;
+            w->axes = src2 & (CRASH_SRC_XH | CRASH_SRC_YH);
+            return CrashEv_Alarm;
+        }
+        src1 |= src2;               /* judged as an alert event */
     }
     if (src1 & CRASH_SRC_IA) {
         w->axes = src1 & (CRASH_SRC_XH | CRASH_SRC_YH);
@@ -38,6 +47,29 @@ crash_event_t crash_tick(crash_watch_t *w, unsigned src1, unsigned src2)
         return CrashEv_Released;
     }
     return CrashEv_None;
+}
+
+int crash_ramp_demotes(long long age_ms, long long since_poll_ms)
+{
+    if (age_ms < 0 || since_poll_ms < 0)
+        return 0;
+    return age_ms <= since_poll_ms + CRASH_RAMP_MARGIN_MS;
+}
+
+long long crash_ramp_age_parse(const char *text)
+{
+    long long v = 0;
+    const char *p = text;
+    if (!p || *p < '0' || *p > '9')
+        return -1;
+    for (; *p >= '0' && *p <= '9'; p++) {
+        if (v > 9999999999LL)       /* far past the kernel's 32-bit count */
+            return -1;
+        v = v * 10 + (*p - '0');
+    }
+    if (*p == '\n')
+        p++;
+    return *p ? -1 : v;
 }
 
 void crash_reset(crash_watch_t *w)

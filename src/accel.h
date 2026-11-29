@@ -75,6 +75,36 @@ typedef struct {
  * ignores everything after it. */
 crash_event_t crash_tick(crash_watch_t *w, unsigned src1, unsigned src2);
 
+/* As crash_tick, for a poll whose interval a kernel controlled ramp
+ * touched (@in_ramp, crash_ramp_demotes). A ramp changes the step clock in
+ * steps (a stop, a pause's backward run, a resume); the abort tier has
+ * tripped on the bench reference, at its default threshold, during a
+ * cloud pause's ramps. In such a poll an abort event is judged as an
+ * alert event: it raises the pause tier with its axes, whatever the alert
+ * thresholds are, and latches no alarm. The sources latch over the whole
+ * poll interval, so an abort latched before the ramp in that interval
+ * (up to about 1 s, a crash under a lit cut included) is judged so too.
+ * Outside such a poll it is crash_tick. */
+crash_event_t crash_tick_ramp(crash_watch_t *w, unsigned src1, unsigned src2,
+                              int in_ramp);
+
+/* How long after a ramp ends the head may still ring: the settle margin
+ * a poll interval is widened by. */
+#define CRASH_RAMP_MARGIN_MS 250
+
+/* Whether a poll's latched sources cover a ramp: @age_ms is the kernel's
+ * cnc/ramp_age_ms as crash_ramp_age_parse gave it (0 while a ramp is under
+ * way, -1 unreadable) and @since_poll_ms the time since the sources were
+ * last read (or cleared at the arm). True when a ramp is under way, ended
+ * inside that interval, or ended within the settle margin before the
+ * interval began. An unreadable age is never a ramp: the abort is judged
+ * in full. */
+int crash_ramp_demotes(long long age_ms, long long since_poll_ms);
+
+/* The text of cnc/ramp_age_ms as a number of ms, or -1 for anything that
+ * is not one whole decimal count (no text, a sign, trailing junk). */
+long long crash_ramp_age_parse(const char *text);
+
 /* A new run session: both tiers and the counters cleared. */
 void crash_reset(crash_watch_t *w);
 

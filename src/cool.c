@@ -511,6 +511,7 @@ static crash_watch_t crash_w;
 static int crash_hw_state = 0;      /* 0 untried this session, 1 armed, -1 off for the session */
 static int crash_hw_armed = 0;
 static int crash_poll_errs = 0;     /* consecutive; 3 stands the watch down */
+static double crash_read_at = 0.0;  /* the sources last read, or cleared at the arm */
 static const char *pub_accel_watch = "watch";
 static long run_duty[3] = {-1, -1, -1};
 static long cmd_duty[3] = {-1, -1, -1};   /* what fans_run last wrote */
@@ -3238,7 +3239,13 @@ static void engine_tick_body(void)
      * owns the ODR and full scale only while armed. IG1 (per-axis
      * alert) is the pause tier, released after quiet polls; IG2
      * (shared abort) is the fail tier: motion stopped, latch locked,
-     * a fault for the rest of the run session. A head that stops
+     * a fault for the rest of the run session. A poll whose interval a
+     * kernel controlled ramp touched, or a poll that began within the
+     * settle margin after a ramp ended (cnc/ramp_age_ms), judges an IG2
+     * event as an IG1 one (crash_tick_ramp): the abort has tripped on the
+     * bench reference during a cloud pause's ramps. Any IG2 event latched
+     * in that interval is judged so, one latched before the ramp began
+     * (up to about 1 s, lit or dark) included. A head that stops
      * answering, or that cannot be opened or armed, stands the watch
      * down for the session, said once; the next session tries again.
      * The engine owns the bus handle: every arm claims it first, opening
@@ -3258,6 +3265,7 @@ static void engine_tick_body(void)
                                     (int)accel_abort) == 0) {
                 crash_hw_state = 1;
                 crash_hw_armed = 1;
+                crash_read_at = mono_s();
                 char msg[96];
                 snprintf(msg, sizeof(msg),
                          "crash watch armed (alert x=%d y=%d abort=%d)",
@@ -3279,8 +3287,40 @@ static void engine_tick_body(void)
             unsigned s1, s2;
             if (crash_hw_poll(&s1, &s2) == 0) {
                 crash_poll_errs = 0;
-                char msg[96];
-                switch (crash_tick(&crash_w, s1, s2)) {
+                char msg[112];
+                /* The kernel's ramp age, read after the sources: a ramp
+                 * under way, one that ended inside the interval they
+                 * latched over, or one that ended within the settle
+                 * margin before it began, makes any abort event of this
+                 * poll an alert, whenever in the interval it latched.
+                 * Unreadable: the abort in full. */
+                char age_path[128], age_buf[24];
+                long long age_ms = -1;
+                snprintf(age_path, sizeof(age_path), "%scnc/ramp_age_ms",
+                         ff_sysfs_root());
+                int age_fd = open(age_path, O_RDONLY | O_CLOEXEC);
+                if (age_fd >= 0) {
+                    ssize_t n = read(age_fd, age_buf, sizeof(age_buf) - 1);
+                    close(age_fd);
+                    if (n > 0) {
+                        age_buf[n] = '\0';
+                        age_ms = crash_ramp_age_parse(age_buf);
+                    }
+                }
+                double read_at = mono_s();
+                int in_ramp = crash_ramp_demotes(age_ms,
+                                                 (long long)((read_at - crash_read_at) * 1000.0));
+                crash_read_at = read_at;
+                crash_event_t ev = crash_tick_ramp(&crash_w, s1, s2, in_ramp);
+                if (ev == CrashEv_Alert && in_ramp && (s2 & CRASH_SRC_IA)) {
+                    snprintf(msg, sizeof(msg),
+                             "head jolt in a controlled ramp (axes %s) - judged as a "
+                             "bump, fire blocked until the signal clears",
+                             crash_axes_name(crash_w.axes));
+                    warn(msg);
+                    ev = CrashEv_None;
+                }
+                switch (ev) {
                 case CrashEv_Alarm:
                     snprintf(msg, sizeof(msg),
                              "HEAD CRASH SIGNAL (axes %s) - motion stopped, "

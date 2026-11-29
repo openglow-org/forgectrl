@@ -9,7 +9,9 @@
  * quiet run of polls releases it; an IG2 event latches the fail tier
  * for the session whatever comes after; axis bits without IA are noise
  * on either source; a session reset clears both; the axis bits ride
- * along for the log line.
+ * along for the log line. In a poll a kernel controlled ramp touched,
+ * an IG2 event raises the pause tier instead, and only there: the ramp's
+ * interval, its settle margin, and an age that cannot be read.
  *
  * The bus handle: the real accel.c, included here over a fake bus that
  * carries a model of the head LIS2HH12. The model keeps the registers;
@@ -257,6 +259,45 @@ static void tiers(void)
     CHECK(crash_tick(&w, 0, CRASH_SRC_IA | CRASH_SRC_YH) == CrashEv_Alarm,
           "an abort during a standing alert still latches the alarm");
     CHECK(w.alarm, "latched");
+
+    printf("abort in a controlled ramp\n");
+    crash_reset(&w);
+    CHECK(crash_tick_ramp(&w, 0, CRASH_SRC_IA | CRASH_SRC_XH, 1) == CrashEv_Alert
+          && !w.alarm && w.alert && w.axes == CRASH_SRC_XH,
+          "an abort event in a ramp's poll raises the alert with its axes, no alarm, "
+          "with no alert event beside it");
+    for (int i = 0; i < CRASH_CLEAR_TICKS; i++)
+        crash_tick_ramp(&w, 0, 0, 1);
+    CHECK(!w.alert && !w.alarm, "and quiet polls release it as any alert");
+    crash_tick_ramp(&w, CRASH_SRC_IA | CRASH_SRC_XH, 0, 0);
+    CHECK(w.alert && crash_tick_ramp(&w, 0, CRASH_SRC_IA | CRASH_SRC_YH, 1) == CrashEv_None
+          && !w.alarm && w.alert,
+          "an abort event in a ramp's poll with an alert standing: still no alarm");
+    for (int i = 0; i < CRASH_CLEAR_TICKS; i++)
+        crash_tick_ramp(&w, 0, 0, 1);
+    CHECK(crash_tick_ramp(&w, 0, CRASH_SRC_IA | CRASH_SRC_YH, 0) == CrashEv_Alarm
+          && w.alarm, "the same event outside a ramp latches the alarm");
+
+    printf("the ramp's interval\n");
+    CHECK(crash_ramp_demotes(0, 1000), "a ramp under way at the read");
+    CHECK(crash_ramp_demotes(400, 1000), "a ramp that ended inside the interval");
+    CHECK(crash_ramp_demotes(1250, 1000),
+          "one that ended the 250 ms settle margin before it");
+    CHECK(!crash_ramp_demotes(1251, 1000),
+          "one that ended before that: the abort in full");
+    CHECK(!crash_ramp_demotes(4294967295LL, 1000), "no ramp since the module loaded");
+    CHECK(!crash_ramp_demotes(-1, 1000), "an unreadable age: the abort in full");
+    CHECK(crash_ramp_age_parse("250\n") == 250 && crash_ramp_age_parse("0") == 0 &&
+          crash_ramp_age_parse("4294967295\n") == 4294967295LL,
+          "the attribute's counts read as written");
+    CHECK(crash_ramp_age_parse(NULL) == -1 && crash_ramp_age_parse("") == -1 &&
+          crash_ramp_age_parse("-5\n") == -1 && crash_ramp_age_parse("12x") == -1 &&
+          crash_ramp_age_parse("99999999999999999999") == -1,
+          "anything else is unreadable");
+    crash_reset(&w);
+    CHECK(crash_tick_ramp(&w, 0, CRASH_SRC_IA | CRASH_SRC_XH,
+                          crash_ramp_demotes(crash_ramp_age_parse(""), 1000))
+          == CrashEv_Alarm, "an abort with the age unreadable latches the alarm");
 
     printf("session reset\n");
     crash_reset(&w);
