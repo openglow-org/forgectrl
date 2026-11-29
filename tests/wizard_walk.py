@@ -35,7 +35,11 @@ machine says ready, and a step left mid-wait withdraws it, even one left
 before its start was answered, and a request that ended says not to
 press); the account
 (against the mock: a failed revoke warns, each half of the warning named
-alone); preferences; the machine;
+alone; then, on a change of owner, the signing keys the last owner added
+offered ticked with no package installed, kept unticked and removed
+ticked with the count said, with a package the package choice offered
+ticked and the key choice following it, and a failed wipe taking the
+keys alone and saying both); preferences; the machine;
 cloud mode left off; against the mock, the intake fans check run to its
 result (through a prompt whose options are text, one shaped like code,
 one with quotes, each shown as written and the code-shaped one answered
@@ -193,7 +197,8 @@ var PLAN = __PLAN__, PROMPT = PLAN.check && PLAN.check.prompt;
  *   documents.0.hash: no page reads it (the page posts the ETag of
  *     GET /advisories/<id>); the host tests seed their records with it
  * The page also reads fields that a first run's GET /wiz does not carry:
- *   users.extension_packages: sent only while an owner reset is pending
+ *   users.extension_packages and users.extension_keys: sent only while
+ *     an owner reset is pending
  *   the extensions entries' id, title, done and unanswered: sent only
  *     when a package adds a check
  *   machine.model_label: neither backend sends it */
@@ -468,6 +473,94 @@ var STEPS = [
             aw({ tokens_revoked: true, camera_key_rotated: true }))
           throw new Error('the account warning does not name each failure alone, or names one that did not happen');
         return walkMock('revoke_fails=0'); }); }],
+  /* A change of owner (the mock's owner_reset): the account step offers
+   * the signing keys the last owner added on their own, ticked, with no
+   * package installed; unticked they stay, ticked they go, and the page
+   * says how many went. With a package installed the package choice is
+   * offered ticked as it always was, the key choice follows it while it
+   * is ticked (ticked again when it is ticked again), and is its own,
+   * ticked, once the packages are kept. A package wipe that fails takes
+   * the keys alone, and the page says what stayed and what went. The
+   * mock ends as it began. */
+  ['a change of owner is offered the last owner\'s keys ticked with no package installed, keeps them unticked and removes them ticked; with a package the package choice starts ticked and the key choice follows it; a failed wipe removes the keys alone and says both', function () {
+    if (!PLAN.mock) return Promise.resolve();          /* the mock's reset alone */
+    var pkgs = 0;
+    var reopen = function (qs) {
+      return walkMock(qs)
+        .then(function () { return new Promise(function (ok) { w().load(function () { w().show('account'); ok(); }); }); })
+        .then(function () { return until('the account step again', function () { return on('st-account'); }); });
+    };
+    var make = function () {
+      set('#a-name', NAME, 'input'); set('#a-pw', PW, 'input'); set('#a-pw2', PW, 'input'); click('#a-go');
+      return until('the account made again', function () { return on('st-preferences'); })
+        .then(function () { return walkMock(''); });
+    };
+    var keysOffered = function (disabled) {
+      return shown('#a-keys-field') && q('#a-keys').checked && q('#a-keys').disabled === disabled;
+    };
+    return walkMock('')
+      .then(function (m) { pkgs = m.ext_pkgs; return reopen('owner_reset=1&pkgs=0'); })
+      .then(function () {
+        if (shown('#a-wipe-field')) throw new Error('the package choice is offered with no package installed');
+        if (!keysOffered(false)) throw new Error('with no package installed the last owner\'s keys are not offered, ticked');
+        q('#a-keys').checked = false;
+        return make();
+      })
+      .then(function (m) {
+        if (m.ext_keys !== 1) throw new Error('the keys left unticked were removed (' + m.ext_keys + ' left)');
+        return reopen('owner_reset=1');
+      })
+      .then(function () {
+        if (!keysOffered(false)) throw new Error('the key choice does not start ticked on the next reset');
+        return make();
+      })
+      .then(function (m) {
+        if (m.ext_keys !== 0) throw new Error('the keys ticked stayed (' + m.ext_keys + ' left)');
+        /* The page says how many went: the one key the mock held. */
+        if (!/\b1 key/.test(q('#a-msg').textContent))
+          throw new Error('the page does not say the one key went: ' + JSON.stringify(q('#a-msg').textContent));
+        return reopen('owner_reset=1&pkgs=1&keys=1');
+      })
+      .then(function () {
+        var tick = function (on) {
+          q('#a-wipe').checked = on;
+          q('#a-wipe').dispatchEvent(new (w().Event)('change', { bubbles: true }));
+        };
+        if (!shown('#a-wipe-field') || !q('#a-wipe').checked) throw new Error('the package choice is not offered, ticked');
+        if (!keysOffered(true)) throw new Error('the key choice does not follow the package choice while it is ticked');
+        tick(false);
+        if (!keysOffered(false)) throw new Error('with the packages kept the key choice is not its own, ticked');
+        /* Both cleared, then the packages ticked again: their removal takes
+         * the keys, so the key box shows that, ticked and off. */
+        q('#a-keys').checked = false;
+        tick(true);
+        if (!keysOffered(true)) throw new Error('the key choice is not ticked again when the package choice is');
+        tick(false);
+        q('#a-keys').checked = false;
+        return make();
+      })
+      .then(function (m) {
+        if (m.ext_pkgs !== pkgs || m.ext_keys !== 1)
+          throw new Error('kept packages and keys did not stay: ' + m.ext_pkgs + ' of ' + pkgs + ' packages, ' + m.ext_keys + ' key(s)');
+        /* A package wipe that fails: the keys go alone, and the page says
+         * both. */
+        return reopen('owner_reset=1&wipe_fails=1');
+      })
+      .then(function () {
+        if (!q('#a-wipe').checked) throw new Error('the package choice is not offered, ticked');
+        return make();
+      })
+      .then(function (m) {
+        var msg = q('#a-msg').textContent;
+        if (m.ext_keys !== 0 || m.ext_pkgs !== pkgs)
+          throw new Error('after a failed wipe the keys did not go alone: ' + m.ext_pkgs + ' packages, ' + m.ext_keys + ' key(s)');
+        if (!/not removed/.test(msg) || !/\b1 key/.test(msg))
+          throw new Error('after a failed wipe the page does not say both what stayed and what went: ' + JSON.stringify(msg));
+        return walkMock('wipe_fails=0&keys=1');
+      })
+      .then(function (m) {
+        if (m.ext_pkgs !== pkgs || m.ext_keys !== 1) throw new Error('the mock is not as it began');
+      }); }],
   /* The way back to the factory firmware takes the button pressed for
    * its own dialog (a consent, for=factory): Go back is offered only once
    * the machine says the consent is ready, a button that was not pressed
@@ -1673,6 +1766,19 @@ class Walk(devserver.Handler):
                         Walk.mock.motion_state = q["motion_state"] or None
                     if "revoke_fails" in q:
                         Walk.mock.revoke_fails = q["revoke_fails"] == "1"
+                    if not hasattr(Walk, "keys_kept"):
+                        Walk.keys_kept = dict(Walk.mock.ext_keys)
+                    if q.get("owner_reset") == "1":
+                        Walk.mock.wiz["reset"] = True
+                    if q.get("pkgs") == "0":
+                        Walk.pkgs_kept = Walk.mock.ext_packages
+                        Walk.mock.ext_packages = []
+                    if q.get("pkgs") == "1" and hasattr(Walk, "pkgs_kept"):
+                        Walk.mock.ext_packages = Walk.pkgs_kept
+                    if q.get("keys") == "1":
+                        Walk.mock.ext_keys = dict(Walk.keys_kept)
+                    if "wipe_fails" in q:
+                        Walk.mock.wipe_fails = q["wipe_fails"] == "1"
                     if "press_refuse" in q:
                         Walk.mock.press_refuse = q["press_refuse"] == "1"
                     if "press_ended" in q:
@@ -1733,7 +1839,8 @@ class Walk(devserver.Handler):
                                     "reserve_held": Walk.reserve_held, "late_rec": Walk.late_rec,
                                     "late_left": len(Walk.late_q), "late_busy": Walk.late_busy,
                                     "late_others": Walk.late_others, "dark_late": Walk.dark_late,
-                                    "dark_busy": Walk.dark_busy})
+                                    "dark_busy": Walk.dark_busy, "ext_pkgs": len(Walk.mock.ext_packages),
+                                    "ext_keys": len(Walk.mock.ext_keys)})
         if Walk.daemon:
             return self._proxy(u)
         if self.command in ("GET", "HEAD") and (u.path in ("/setup", "/login") or (u.path == "/" and "action" not in q)):

@@ -9,7 +9,10 @@
  * form of one before it is an argument, the actions are a closed list and
  * become exactly the host's commands, nothing of a request is ever a shell
  * word, the host's refusal is passed on in its words, a host that cannot
- * be run or says something that is no JSON is 502, the status document
+ * be run or says something that is no JSON is 502, a change of owner's
+ * removal of the owner's keys asks for each listed key by name and goes
+ * past a refusal, saying the first, and their count is unknown (-1)
+ * when the host cannot be run, the status document
  * carries the host's own status only while that host is alive, and its
  * two lists are read once per EXTPKG_STATUS_CACHE_S unless a command ran
  * through the host since, kept only when both answered, a read made while
@@ -240,6 +243,38 @@ int main(void)
         host_says("echo '{\"ok\": true}'");
         int rc = extpkg_action("org.example.notify", acts[i].action, &status, why, sizeof(why));
         CHECK(rc == 0 && status == 200 && !strcmp(ran(), acts[i].ran), "%s: rc %d, status %d, ran [%s]", acts[i].action, rc, status, ran());
+    }
+
+    /* A change of owner's keys alone: every key the host lists is removed
+     * by its name, a refusal does not stop the keys after it, and the
+     * first refusal is what is said. */
+    {
+        char log[320], body[1200];
+        snprintf(log, sizeof(log), "%s/removed", dir);
+        unlink(log);
+        snprintf(body, sizeof(body),
+                 "case \"$1\" in\n"
+                 "keys) echo '{\"ok\": true, \"keys\": [{\"name\": \"a\", \"key\": \"\"}, {\"name\": \"b\", \"key\": \"\"}, "
+                 "{\"name\": \"c\", \"key\": \"\"}]}' ;;\n"
+                 "key-remove) echo \"$2\" >> %s; [ \"$2\" = b ] && { echo '{\"ok\": false, \"error\": \"b will not go\"}'; exit 1; }; "
+                 "echo '{\"ok\": true}' ;;\n"
+                 "*) echo '{\"ok\": false}'; exit 1 ;;\n"
+                 "esac", log);
+        host_says(body);
+        int n = -1;
+        int rc = extpkg_keys_remove(&n, why, sizeof(why));
+        char got[64] = "";
+        FILE *f = fopen(log, "r");
+        size_t len = f ? fread(got, 1, sizeof(got) - 1, f) : 0;
+        if (f)
+            fclose(f);
+        got[len] = '\0';
+        CHECK(rc == -1 && n == 2 && !strcmp(why, "b will not go") && !strcmp(got, "a\nb\nc\n"),
+              "the owner's keys: rc %d, %d removed, why [%s], asked to remove [%s]", rc, n, why, got);
+        /* A host that cannot be run gives an unknown count, never none: the
+         * reset then still offers the keys. */
+        host_says("exit 127");
+        CHECK(extpkg_key_count() == -1, "a host that cannot be run counts %d owner keys, not -1", extpkg_key_count());
     }
 
     /* Where close_range is refused, the child closes every descriptor up to

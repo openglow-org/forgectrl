@@ -4,17 +4,21 @@
  * Written by Scott Wiederhold
  * SPDX-License-Identifier: MIT
  *
- * host_ext.sh compiles this with RAN_FILE and KEY_DIR defined and points
- * FORGECTRL_FORGEEXT at the binary. Run as "run" alone, it is the host
- * that is alive: it writes FORGECTRL_EXT_STATUS with its own pid and one
- * running service, and sleeps until it is killed, so the daemon's check of
- * /proc/<pid>/exe against FORGECTRL_FORGEEXT, and its command line, find this binary as the host. Run as any
- * other command, it appends its arguments to RAN_FILE as one line, answers
- * on standard output as the host's command line does for one package,
+ * host_ext.sh compiles this with RAN_FILE, KEY_DIR, INSTALL_SLOW and
+ * NO_PKGS defined and points FORGECTRL_FORGEEXT at the binary. Run as
+ * "run" alone, it is the host that is alive: it writes FORGECTRL_EXT_STATUS
+ * with its own pid and one running service, and sleeps until it is killed,
+ * so the daemon's check of /proc/<pid>/exe against FORGECTRL_FORGEEXT, and
+ * its command line, find this binary as the host. Run as any other
+ * command, it appends its arguments to RAN_FILE as one line, answers on
+ * standard output as the host's command line does for one package,
  * org.example.hostext (inspected as official when its bytes say so, its
- * payload digest DIGEST whatever the bytes), and
- * exits; its install lasts while the file INSTALL_SLOW stands.
+ * payload digest DIGEST whatever the bytes; listed while the file NO_PKGS
+ * does not stand), and exits; its install lasts while the file
+ * INSTALL_SLOW stands. The owner's keys are the *.pub files in KEY_DIR,
+ * listed by name and removed by name.
  */
+#include <dirent.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -98,6 +102,32 @@ static int key_add(const char *name, const char *file)
     return f ? answer("{\"ok\": true}", 0) : answer("{\"ok\": false, \"error\": \"the stand-in host cannot copy the key\"}", 1);
 }
 
+static int keys(void)
+{
+    DIR *d = opendir(KEY_DIR);
+    struct dirent *e;
+    int first = 1;
+    fputs("{\"ok\": true, \"keys\": [", stdout);
+    while (d && (e = readdir(d)) != NULL) {
+        size_t len = strlen(e->d_name);
+        if (e->d_name[0] == '.' || len < 5 || strcmp(e->d_name + len - 4, ".pub") != 0)
+            continue;
+        printf("%s{\"name\": \"%.*s\", \"key\": \"\"}", first ? "" : ", ", (int)(len - 4), e->d_name);
+        first = 0;
+    }
+    if (d)
+        closedir(d);
+    return answer("]}", 0);
+}
+
+static int key_remove(const char *name)
+{
+    char path[4096];
+    snprintf(path, sizeof(path), "%s/%s.pub", KEY_DIR, name);
+    return unlink(path) == 0 ? answer("{\"ok\": true}", 0)
+                             : answer("{\"ok\": false, \"error\": \"no key called that is here\"}", 1);
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2)
@@ -139,7 +169,11 @@ int main(int argc, char **argv)
     if (!strcmp(cmd, "key-add") && argc > 3)
         return key_add(argv[2], argv[3]);
     if (!strcmp(cmd, "keys"))
-        return answer("{\"ok\": true, \"keys\": []}", 0);
+        return keys();
+    if (!strcmp(cmd, "key-remove") && argc > 2)
+        return key_remove(argv[2]);
+    if (!strcmp(cmd, "list") && access(NO_PKGS, F_OK) == 0)
+        return answer("{\"ok\": true, \"packages\": []}", 0);
     if (!strcmp(cmd, "list"))
         return answer("{\"ok\": true, \"packages\": [{\"id\": \"" ID "\", \"tier\": \"community\", \"enabled\": true, "
                       "\"hold\": \"advisory\", \"grants\": [\"hold\"], \"effective\": [\"wizard\"], "

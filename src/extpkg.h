@@ -129,6 +129,21 @@ int extpkg_wipe(int *packages, int *keys, char *why, size_t wlen);
  * the host cannot be asked. */
 int extpkg_count(void);
 
+/* How many keys the owner added, for the offer to remove them: -1 when
+ * the host cannot be asked. */
+int extpkg_key_count(void);
+
+/* Every key the owner added, and nothing else, for a change of owner that
+ * keeps the packages or has none: a key the last owner added would go on
+ * making a package signed with it read as community, so it installs with
+ * the typed phrase instead of the machine's button. Each key the host
+ * lists is removed by its name (`forgeext key-remove`, which reaches only
+ * the owner's key directory: the image's keys are not the host's to list
+ * or remove). The count removed into *keys. 0, or -1 with the words of
+ * the first failure; a failure does not stop the keys after it. This is
+ * the account reset's alone. */
+int extpkg_keys_remove(int *keys, char *why, size_t wlen);
+
 /* Installing, in two requests. The archive is uploaded to one staging
  * file and the host is asked what it is (inspect changes nothing): the
  * answer goes to the operator with the consent its tier takes. Then the

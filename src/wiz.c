@@ -677,11 +677,15 @@ int cb_wiz_status(const struct _u_request *req, struct _u_response *res, void *u
     int may_name = users_exist() && (auth_session_ok(req) || auth_peer_local(req));
     json_object_set_new(u, "name", json_string(may_name ? name : ""));
     /* What a change of owner would have to be asked about. A package can
-     * hold the last owner's credentials, so the account step offers to
-     * take them; it is only asked when there is something to take. */
+     * hold the last owner's credentials, and a key they added goes on
+     * making a package signed with it read as community, so the account
+     * step offers to take each: the packages when there are any, the keys
+     * when there are any or the host cannot say (null). */
     if (users_reset_pending()) {
         int n = extpkg_count();
         json_object_set_new(u, "extension_packages", n < 0 ? json_null() : json_integer(n));
+        int k = extpkg_key_count();
+        json_object_set_new(u, "extension_keys", k < 0 ? json_null() : json_integer(k));
     }
     json_object_set_new(st, "users", u);
 
@@ -1071,10 +1075,15 @@ int cb_wiz_account(const struct _u_request *req, struct _u_response *res, void *
     const char *name = param(req, "name");
     const char *pw = param(req, "password");
     const char *wipe = param(req, "wipe_extensions");
+    const char *wipe_keys = param(req, "wipe_keys");
     char reason[128];
     /* Whether this is a change of owner has to be read before the account
      * is made: making it is what ends the reset. */
     int changing_owner = users_reset_pending();
+    /* The packages' removal takes the owner's keys with it; the keys alone
+     * are the choice of an owner who keeps the packages or has none. */
+    int wipe_all = changing_owner && wipe && !strcmp(wipe, "1");
+    int keys_only = changing_owner && !wipe_all && wipe_keys && !strcmp(wipe_keys, "1");
     if (users_create(name, pw, reason, sizeof(reason)) != 0)
         return reply_error(res, 400, reason);
     setup_set_account(name, USERS_UID);
@@ -1106,13 +1115,32 @@ int cb_wiz_account(const struct _u_request *req, struct _u_response *res, void *
      * new owner's, so a failure here is said and is not a refusal of it. */
     int wiped_pkgs = 0, wiped_keys = 0, wipe_failed = 0;
     char wipe_why[160] = "";
-    if (changing_owner && wipe && !strcmp(wipe, "1")) {
+    /* The keys alone: asked for, or after a wipe that failed (the wipe can
+     * stop before it reaches the keys, and a key's removal takes none of
+     * the host's lock). */
+    int keys_alone = keys_only, removed_keys = 0, keys_failed = 0;
+    char keys_why[160] = "";
+    if (wipe_all) {
         if (extpkg_wipe(&wiped_pkgs, &wiped_keys, wipe_why, sizeof(wipe_why)) != 0) {
             wipe_failed = 1;
+            keys_alone = 1;
             fflog(LOG_ERR, "wiz: the extension tree could not be wiped for the new owner: %s", wipe_why);
         } else {
             fflog(LOG_WARNING, "wiz: a new owner took the machine: %d extension package(s) and %d owner key(s) removed",
                   wiped_pkgs, wiped_keys);
+        }
+    }
+    /* On the same terms: the account stands whatever happens here, and a
+     * key that stays is said and is listed on the Keys you trust card for
+     * the owner to remove. */
+    if (keys_alone) {
+        if (extpkg_keys_remove(&removed_keys, keys_why, sizeof(keys_why)) != 0) {
+            keys_failed = 1;
+            fflog(LOG_ERR, "wiz: the last owner's keys were not all removed for the new owner (%d removed): %s",
+                  removed_keys, keys_why);
+        } else {
+            fflog(LOG_WARNING, "wiz: a new owner took the machine: %d owner key(s) removed%s", removed_keys,
+                  wipe_failed ? " after the wipe failed" : ", the packages kept");
         }
     }
 
@@ -1130,7 +1158,15 @@ int cb_wiz_account(const struct _u_request *req, struct _u_response *res, void *
         json_object_set_new(o, "tokens_revoked", json_boolean(revoked));
         json_object_set_new(o, "camera_key_rotated", json_boolean(rotated));
     }
-    if (changing_owner && wipe && !strcmp(wipe, "1")) {
+    if (keys_alone) {
+        json_t *w = json_object();
+        json_object_set_new(w, "ok", json_boolean(!keys_failed));
+        json_object_set_new(w, "keys", json_integer(removed_keys));
+        if (keys_failed)
+            json_object_set_new(w, "error", json_string(keys_why));
+        json_object_set_new(o, "keys_removed", w);
+    }
+    if (wipe_all) {
         json_t *w = json_object();
         json_object_set_new(w, "ok", json_boolean(!wipe_failed));
         json_object_set_new(w, "packages", json_integer(wiped_pkgs));

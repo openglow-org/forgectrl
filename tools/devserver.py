@@ -834,6 +834,7 @@ class Mock:
         self.consent_ended = {}         # a dialog's name -> the words it ended in
         self.upload_unsigned = False    # the staged upload is not signed with the release key
         self.revoke_fails = False       # an account made from none answers that its token revoke failed
+        self.wipe_fails = False         # a change of owner's package wipe fails (its keys then go alone)
         self.rotate_fails = False       # ... and that its camera key rotation failed
         self.press_refuse = False       # the next press start is refused, a job named
         self.press_ended = False        # the take answers that this browser's request ended
@@ -1519,8 +1520,9 @@ class Mock:
                            'reset_pending': w['reset'],
                            'name': w['account'] or ''},
                           # What a change of owner is offered: the packages
-                          # the last one left. Only asked when there are any.
-                          **({'extension_packages': len(self.ext_packages)}
+                          # the last one left, and the keys they added.
+                          **({'extension_packages': len(self.ext_packages),
+                              'extension_keys': len(self.ext_keys)}
                              if w['reset'] else {})),
             'button': w['button'], 'tls_fingerprint': MOCK_FINGERPRINT,
             'session': True,
@@ -2669,11 +2671,20 @@ class Mock:
             # A change of owner may take the extension tree with it: every
             # package, its data, and every key the last owner added. They
             # can hold that owner's credentials.
-            wiped = None
-            if w['reset'] and form.get('wipe_extensions') == '1':
+            # Or, keeping the packages or after a wipe that failed, every key
+            # the last owner added alone.
+            wiped = keys_removed = None
+            if w['reset'] and form.get('wipe_extensions') == '1' and self.wipe_fails:
+                wiped = {'ok': False, 'packages': 0, 'keys': 0, 'error': 'the mock refuses the wipe'}
+                keys_removed = {'ok': True, 'keys': len(self.ext_keys)}
+                self.ext_keys = {}
+            elif w['reset'] and form.get('wipe_extensions') == '1':
                 wiped = {'ok': True, 'packages': len(self.ext_packages),
                          'keys': len(self.ext_keys)}
                 self.ext_packages = []
+                self.ext_keys = {}
+            elif w['reset'] and form.get('wipe_keys') == '1':
+                keys_removed = {'ok': True, 'keys': len(self.ext_keys)}
                 self.ext_keys = {}
             from_none = not w['account'] or w['reset']
             w['account'] = name
@@ -2686,6 +2697,8 @@ class Mock:
                 body['camera_key_rotated'] = not self.rotate_fails
             if wiped:
                 body['wiped'] = wiped
+            if keys_removed:
+                body['keys_removed'] = keys_removed
             return 200, {'Content-Type': 'application/json',
                          'Set-Cookie': 'ffsid=' + '0' * 64 + '; Path=/; HttpOnly'
                          }, json.dumps(body).encode()

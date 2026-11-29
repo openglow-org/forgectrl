@@ -648,23 +648,56 @@ function cancelPress() {
 /* ---- Account ---------------------------------------------------------- */
 
 /* A change of owner is offered the extension packages the last one left:
- * a package can hold their tokens and credentials, and a key they added
- * would go on making their packages read as trusted. The offer is only
- * made when there is something to take, and it is ticked by default. */
+ * a package can hold their tokens and credentials. That offer is made
+ * only when a package is installed, and it is ticked by default. The
+ * signing keys the last owner added are offered on their own, whether or
+ * not a package is installed: a key of theirs would go on making a package
+ * signed with it install with the typed phrase instead of the machine's
+ * button. That offer is made whenever such a key is there (or the machine
+ * cannot say), and it is ticked by default too. Removing the packages
+ * takes the keys with them, so the key choice follows it while it is
+ * ticked. */
 function initAccount() {
-  var n = W && W.users ? W.users.extension_packages : undefined,
-    field = $('a-wipe-field');
-  if (!field) return;
-  if (!(W && W.users && W.users.reset_pending) || !n) {
+  var u = W && W.users,
+    reset = !!(u && u.reset_pending),
+    n = u ? u.extension_packages : undefined,
+    k = u ? u.extension_keys : undefined,
+    field = $('a-wipe-field'),
+    kfield = $('a-keys-field');
+  if (!field || !kfield) return;
+  if (!reset || !n) {
     field.style.display = 'none';
-    return;
+  } else {
+    field.style.display = '';
+    $('a-wipe').checked = true;
+    $('a-wipe-help').textContent =
+      n === 1
+        ? 'One package is installed. It and its data go, with any signing key the last owner added: a package can hold their credentials.'
+        : n + ' packages are installed. They and their data go, with any signing key the last owner added: a package can hold their credentials.';
   }
-  field.style.display = '';
-  $('a-wipe').checked = true;
-  $('a-wipe-help').textContent =
-    n === 1
-      ? 'One package is installed. It and its data go, with any signing key the last owner added: a package can hold their credentials.'
-      : n + ' packages are installed. They and their data go, with any signing key the last owner added: a package can hold their credentials.';
+  if (!reset || k === 0 || k === undefined) {
+    kfield.style.display = 'none';
+  } else {
+    kfield.style.display = '';
+    $('a-keys').checked = true;
+    $('a-keys-help').textContent =
+      'A package signed with a key the last owner added installs with the typed phrase instead of the button. The OpenGlow key stays.';
+  }
+  keysFollow();
+}
+function keysFollow() {
+  var all = $('a-wipe-field').style.display !== 'none' && $('a-wipe').checked;
+  $('a-keys').disabled = all;
+  if (all) $('a-keys').checked = true;
+}
+$('a-wipe').addEventListener('change', keysFollow);
+/* What the removal of the last owner's keys did, as far as it is known:
+ * a failure may come before the keys could be read, so it says neither
+ * that a key stays nor that none does. */
+function keysSaid(kr) {
+  return kr.ok === false
+    ? "the last owner's keys could not all be checked or removed (see the Keys you trust card): " + kr.error
+    : kr.keys + ' key(s) removed';
 }
 
 /* An account made from none revokes every API token and changes the camera
@@ -689,15 +722,20 @@ $('acct').addEventListener('submit', function (e) {
     return;
   }
   if ($('a-wipe-field').style.display !== 'none' && $('a-wipe').checked) body.wipe_extensions = '1';
+  else if ($('a-keys-field').style.display !== 'none' && $('a-keys').checked) body.wipe_keys = '1';
   $('a-go').disabled = true;
   setMsg('a-msg', 'creating…');
   post('/wiz/account', body)
     .then(function (j) {
-      var w = j && j.wiped;
+      var w = j && j.wiped,
+        kr = j && j.keys_removed;
       var warn = accountWarning(j);
       if (warn) toast('Account made: finish on the System card', warn, false, true);
-      if (w && w.ok === false) setMsg('a-msg', 'account made; the packages were not removed: ' + w.error, 'bad');
+      if (w && w.ok === false)
+        setMsg('a-msg', 'account made; the packages were not removed: ' + w.error + (kr ? '; ' + keysSaid(kr) : ''), 'bad');
       else if (w) setMsg('a-msg', 'done; ' + w.packages + ' package(s) and ' + w.keys + ' key(s) removed', 'ok');
+      else if (kr && kr.ok === false) setMsg('a-msg', 'account made; ' + keysSaid(kr), 'bad');
+      else if (kr) setMsg('a-msg', 'done; ' + keysSaid(kr), 'ok');
       else setMsg('a-msg', 'done', 'ok');
       load(function () {
         show(firstOpen());

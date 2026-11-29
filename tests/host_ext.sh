@@ -49,6 +49,16 @@
 #     owned and not B's, and the token's with no session; B's abort is
 #     409 and the run goes on; B's takeover makes it B's and not A's, and
 #     B's abort ends it aborted; both log out
+#   a change of owner with no package installed and two keys the last
+#     owner added (the reset the button's hold leaves, users.reset): GET
+#     /wiz offers the keys (none of the packages); an account refused
+#     (400) with wipe_keys=1 removes nothing; the account made with the
+#     key choice unticked keeps both and runs no key-remove; on the next
+#     reset, made with wipe_keys=1, the host is asked for its keys and to
+#     remove each by name, and for nothing else (no wipe), and both are
+#     gone; outside a reset, a logged-in account change with wipe_keys=1
+#     removes nothing; and on a reset with a package, a wipe that fails
+#     (the stand-in has none) takes the keys alone, and says both
 #
 # No package is installed and no key is added: each takes the machine's
 # button, which a host does not have. Nothing posts confirm=1, a reboot,
@@ -165,7 +175,8 @@ echo 8 > "$T/switches"
 : > "$T/pulse"
 echo "cool_intake_fans = 1" > "$T/data/forgefirm.conf"
 command -v cc > /dev/null || fatal "no C compiler (cc): the host's stand-in is compiled here"
-cc -O2 -DRAN_FILE="\"$RAN\"" -DKEY_DIR="\"$T/keys\"" -DINSTALL_SLOW="\"$T/install.slow\"" -o "$T/bin/forgeext" "$HERE/host_ext_forgeext.c" \
+cc -O2 -DRAN_FILE="\"$RAN\"" -DKEY_DIR="\"$T/keys\"" -DINSTALL_SLOW="\"$T/install.slow\"" -DNO_PKGS="\"$T/nopkgs\"" \
+    -o "$T/bin/forgeext" "$HERE/host_ext_forgeext.c" \
     || fatal "the host's stand-in did not compile"
 # The clock stand-in: the daemon's reading of the wall clock (time() and
 # CLOCK_REALTIME) runs ahead by the seconds the file WALLSHIFT_FILE names
@@ -468,6 +479,67 @@ expect 'aborted|false' "$(jget "$T/dark.json" '"%s|%s" % (d.get("error"), json.d
 for c in "$A" "$B"; do
     expect 200 "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Cookie: $c" "$URL/logout")" "a session logs out"
 done
+
+echo "== a change of owner: the last owner's keys"
+# The reset as the button's hold leaves it, read at the daemon's start; no
+# package installed, and two keys the last owner added. The host lists
+# only the owner's keys and removes only by name: the image's keys are
+# none of its to name (forgeext's install_test proves key-remove refuses
+# a path).
+stop_daemon
+: > "$T/nopkgs"
+printf 'the last owner key one\n' > "$T/keys/maker.pub"
+printf 'the last owner key two\n' > "$T/keys/friend.pub"
+: > "$T/data/users.reset"
+start_daemon
+curl -s -o "$T/wiz.json" "$URL/wiz" || fatal "GET /wiz failed"
+expect 'true|0|2' "$(jget "$T/wiz.json" '"%s|%s|%s" % (json.dumps(d["users"]["reset_pending"]), d["users"].get("extension_packages"), d["users"].get("extension_keys"))')" \
+    "GET /wiz on the reset: no package, and the last owner's two keys to offer"
+# removed_since <runs before>: the removals the host was asked for since
+removed_since() { tail -n +$(($1 + 1)) "$RAN" | grep '^key-remove\|^wipe'; }
+n=$(runs)
+expect 400 "$(post /wiz/account "$TOKEN" -d name=$MNAME -d password=short -d wipe_keys=1)" \
+    "an account refused (a short password) with wipe_keys=1 is 400"
+expect 'friend.pub maker.pub' "$(ls "$T/keys" | sort | tr '\n' ' ' | sed 's/ $//')" "and the last owner's keys stay"
+[ -z "$(removed_since $n)" ] && ok "the host was asked to remove nothing" || bad "the host was asked: $(removed_since $n)"
+n=$(runs)
+expect 200 "$(post /wiz/account "$TOKEN" -d name=$MNAME -d password=$MPW)" "the account made with the key choice unticked is 200"
+expect 'friend.pub maker.pub' "$(ls "$T/keys" | sort | tr '\n' ' ' | sed 's/ $//')" "and the last owner's keys stay"
+tail -n +$((n + 1)) "$RAN" | grep -q '^key-remove\|^wipe' && bad "the host was asked to remove: $(tail -n +$((n + 1)) "$RAN")" \
+    || ok "the host was asked to remove nothing"
+stop_daemon
+: > "$T/data/users.reset"
+start_daemon
+n=$(runs)
+expect 200 "$(post /wiz/account "$TOKEN" -d name=$MNAME -d password=$MPW -d wipe_keys=1)" \
+    "on the next reset, the account made with wipe_keys=1 is 200"
+expect 'true|2' "$(jget "$T/body" '"%s|%s" % (json.dumps((d.get("keys_removed") or {}).get("ok")), (d.get("keys_removed") or {}).get("keys"))')" \
+    "it reports the two keys removed"
+[ -z "$(ls -A "$T/keys")" ] && ok "and the last owner's keys are gone" || bad "keys stayed: $(ls "$T/keys")"
+expect 'key-remove friend|key-remove maker' "$(tail -n +$((n + 1)) "$RAN" | grep -v '^keys$\|^list$' | sort | tr '\n' '|' | sed 's/|$//')" \
+    "the host was asked for its keys and to remove each by name, and for nothing else"
+# Outside a reset the keys are not the account step's: a logged-in owner
+# who changes the account with wipe_keys=1 keeps them.
+printf 'the owner key\n' > "$T/keys/mine.pub"
+C=$(login)
+n=$(runs)
+expect 200 "$(curl -s -o "$T/body" -w '%{http_code}' -X POST -H "X-ForgeFIRM-Token: $TOKEN" -H "Cookie: $C" \
+    -d name=$MNAME -d password=$MPW -d wipe_keys=1 "$URL/wiz/account")" \
+    "with no reset, a logged-in account change with wipe_keys=1 is 200"
+[ -e "$T/keys/mine.pub" ] && [ -z "$(removed_since $n)" ] && ok "and removes no key" \
+    || bad "a key was removed outside a reset: $(removed_since $n)"
+# A package wipe that fails (the stand-in answers no wipe) takes the
+# last owner's keys alone, and the answer says both.
+stop_daemon
+rm -f "$T/nopkgs"
+printf 'the last owner key one\n' > "$T/keys/maker.pub"
+: > "$T/data/users.reset"
+start_daemon
+expect 200 "$(post /wiz/account "$TOKEN" -d name=$MNAME -d password=$MPW -d wipe_extensions=1)" \
+    "on a reset with a package, the account made with wipe_extensions=1 is 200"
+expect 'false|true|2' "$(jget "$T/body" '"%s|%s|%s" % (json.dumps((d.get("wiped") or {}).get("ok")), json.dumps((d.get("keys_removed") or {}).get("ok")), (d.get("keys_removed") or {}).get("keys"))')" \
+    "the wipe fails, and the keys go alone: two removed"
+[ -z "$(ls -A "$T/keys")" ] && ok "and the last owner's keys are gone" || bad "keys stayed: $(ls "$T/keys")"
 
 stop_daemon
 if [ $fails -eq 0 ]; then

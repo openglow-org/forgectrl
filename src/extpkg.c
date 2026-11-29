@@ -315,6 +315,65 @@ int extpkg_count(void)
     return n;
 }
 
+/* The host's list of the owner's keys, as a new reference: NULL when the
+ * host cannot be asked. */
+static json_t *owner_keys(void)
+{
+    char *text = NULL;
+    const char *argv[] = { "keys", NULL };
+    if (extpkg_cli(argv, &text) != 0 || !text) {
+        free(text);
+        return NULL;
+    }
+    json_t *j = json_loads(text, 0, NULL);
+    free(text);
+    json_t *keys = json_object_get(j, "keys");
+    json_t *out = json_is_array(keys) ? json_incref(keys) : NULL;
+    json_decref(j);
+    return out;
+}
+
+int extpkg_key_count(void)
+{
+    json_t *keys = owner_keys();
+    int n = keys ? (int)json_array_size(keys) : -1;
+    json_decref(keys);
+    return n;
+}
+
+int extpkg_keys_remove(int *keys, char *why, size_t wlen)
+{
+    *keys = 0;
+    json_t *list = owner_keys();
+    if (!list) {
+        snprintf(why, wlen, "the extension host's command line does not answer");
+        return -1;
+    }
+    int failed = 0;
+    size_t i;
+    json_t *k;
+    json_array_foreach(list, i, k) {
+        const char *name = json_string_value(json_object_get(k, "name"));
+        if (!name || !name[0])
+            continue;
+        char *text = NULL;
+        const char *argv[] = { "key-remove", name, NULL };
+        int rc = extpkg_cli(argv, &text);
+        json_t *j = text ? json_loads(text, 0, NULL) : NULL;
+        free(text);
+        if (rc == 0 && json_is_true(json_object_get(j, "ok"))) {
+            (*keys)++;
+        } else if (!failed) {
+            failed = 1;
+            const char *e = json_string_value(json_object_get(j, "error"));
+            snprintf(why, wlen, "%s", e && e[0] ? e : "the extension host refused");
+        }
+        json_decref(j);
+    }
+    json_decref(list);
+    return failed ? -1 : 0;
+}
+
 int extpkg_wipe(int *packages, int *keys, char *why, size_t wlen)
 {
     char *text = NULL;
