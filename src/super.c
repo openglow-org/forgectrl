@@ -528,7 +528,7 @@ static int sweep_stop(void)
 }
 
 /* Motion-liveness gate, run with mu NOT held (takes seconds; the
- * recovery ladder takes a minute). The DRV8825 drivers can come out of
+ * recovery ladder takes about two minutes). The DRV8825 drivers can come out of
  * a rail power-up unserviceable; each recovery attempt gives them a
  * longer true power-off before re-probing. Returns 1 verified, 0 fault
  * (dead drivers after the ladder, a stepper fault a dead verdict finds,
@@ -578,7 +578,7 @@ static int moves_stopped;
 
 static int probe_sequence(int fd)
 {
-    static const int ladder_s[] = { 0, 5, 15, 30 };
+    static const int ladder_s[] = { 0, 20, 25, 30 };
     char *detail = probe_detail;
 
     if (motors_released()) {

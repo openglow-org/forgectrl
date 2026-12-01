@@ -361,6 +361,7 @@ static int safe_probes = -1;                            /* motion probes at head
 static int probes;                                      /* (the probe fake's count, below) */
 static long stream_seen_stop = -1, stream_seen_latch = -1;  /* the pair as cnc/streaming's first write found it (A) */
 static int enable_opens, disable_opens;                 /* writes of cnc/enable and cnc/disable tried (Q, U) */
+static double enable_at[8], disable_at[8];              /* ...the fake clock at the first eight of each (N) */
 static int open_turn, stop_open_turn, latch_open_turn;  /* the order of the last cnc/stop and cnc/laser_latch writes */
 static int warn_logs, notice_logs;                      /* lines logged at LOG_WARNING and at LOG_NOTICE (J, Q) */
 
@@ -393,10 +394,16 @@ int fake_open(const char *path, int flags, ...)
         stream_seen_stop = get_long("cnc/stop");
         stream_seen_latch = get_long("cnc/laser_latch");
     }
-    if ((flags & O_WRONLY) && names(path, "cnc/enable"))
+    if ((flags & O_WRONLY) && names(path, "cnc/enable")) {
+        if (enable_opens < 8)
+            enable_at[enable_opens] = fake_now;
         enable_opens++;
-    if ((flags & O_WRONLY) && names(path, "cnc/disable"))
+    }
+    if ((flags & O_WRONLY) && names(path, "cnc/disable")) {
+        if (disable_opens < 8)
+            disable_at[disable_opens] = fake_now;
         disable_opens++;
+    }
     if ((flags & O_WRONLY) && names(path, "cnc/laser_latch"))
         latch_open_turn = ++open_turn;
     if ((flags & O_WRONLY) && names(path, "cnc/stop")) {
@@ -1286,7 +1293,7 @@ int main(void)
 
     printf("F. the stop lever reaches a probe in flight\n");
     reset_state();
-    probe_rc = 0;                       /* NO MOTION: the ladder waits 5 s */
+    probe_rc = 0;                       /* NO MOTION: the ladder waits 20 s */
     abort_on_sleep = 12;                /* the lever lands in that wait, after the first probe */
     pthread_mutex_lock(&mu);
     probing = 1;
@@ -1652,7 +1659,11 @@ int main(void)
     probe_rc = 0;                       /* NO MOTION at every rung of the ladder */
     tick();
     CHECK(probes == 4 && super_motion_fault() == 1, "no motion after the ladder: the fault, as the engine reads it");
-    for (int i = 0; i < 10; i++) {
+    CHECK(disable_opens == 3 && enable_opens == 4 &&
+          enable_at[1] - disable_at[0] > 19.9 &&     /* the fake clock sums 0.1 s steps */
+          enable_at[2] - disable_at[1] > enable_at[1] - disable_at[0] &&
+          enable_at[3] - disable_at[2] > enable_at[2] - disable_at[1],
+          "the rail stays off at least 20 s at the first rung, and longer at each rung after");    for (int i = 0; i < 10; i++) {
         tick();
         fake_now += 1.0;
     }
