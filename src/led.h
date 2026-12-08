@@ -22,6 +22,12 @@ typedef enum {
     LED_FLASH_RED,      /* firing is blocked and the panel says why */
 } led_pattern_t;
 
+/* The button's white, the factory firmware's: each channel's target. Every
+ * writer of the button uses the same three levels. */
+#define LED_WHITE_R 200
+#define LED_WHITE_G 255
+#define LED_WHITE_B 255
+
 void led_set(led_pattern_t p);
 void led_release(void);
 /* Whether the button is breathing white, whoever set it: 1 yes, 0 no, -1

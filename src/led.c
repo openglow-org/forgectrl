@@ -60,7 +60,7 @@ void led_set(led_pattern_t p)
 {
     switch (p) {
     case LED_BREATHE_TEAL:  write_pattern(0, 180, 200, 1400, 1400, 16); break;
-    case LED_SOLID_WHITE:   write_pattern(255, 255, 255, 0, 0, 64); break;
+    case LED_SOLID_WHITE:   write_pattern(LED_WHITE_R, LED_WHITE_G, LED_WHITE_B, 0, 0, 64); break;
     case LED_BLINK_AMBER:   write_pattern(255, 110, 0, 350, 350, 160); break;
     case LED_SOLID_GREEN:   write_pattern(0, 255, 40, 0, 0, 64); break;
     case LED_FLASH_RED:     write_pattern(255, 0, 0, 1000, 1000, 160); break;
@@ -74,8 +74,9 @@ void led_release(void)
     led_set(LED_OFF);
 }
 
-/* One channel's pulse_on in milliseconds, or -1. The target is no use here:
- * a pulsing channel's target swings between 0 and 255. */
+/* One channel's pulse_on in milliseconds, or -1. A pulsing channel's
+ * target is the level it swings up to, so the pulse is what says it
+ * pulses. */
 static int rd_pulse(int ch)
 {
     char path[160], text[16];

@@ -38,6 +38,21 @@ static int failures;
 static char root[] = "/tmp/led-test-XXXXXX";
 static const char *const attrs[] = { "target", "speed", "pulse_on", "pulse_off" };
 
+/* One channel's target as it reads, or -1. */
+static int target(int ch)
+{
+    char path[160];
+    int val = -1;
+    snprintf(path, sizeof(path), "%s/button_led_%d/target", root, ch);
+    FILE *f = fopen(path, "r");
+    if (f) {
+        if (fscanf(f, "%d", &val) != 1)
+            val = -1;
+        fclose(f);
+    }
+    return val;
+}
+
 static void put(int ch, const char *attr, int val)
 {
     char path[160];
@@ -85,16 +100,18 @@ int main(void)
     CHECK(led_asks_press() == 0 && led_red_up() == 0, "no press asked, no red");
 
     printf("C. breathing white\n");
-    lamp(255, 255, 255, 1500, 1500, 1500);
+    lamp(LED_WHITE_R, LED_WHITE_G, LED_WHITE_B, 1800, 1800, 1800);
     CHECK(led_asks_press() == 1, "the press is asked for");
     CHECK(led_red_up() == 0, "and that is not the red");
 
     printf("D. solid white\n");
-    lamp(255, 255, 255, 0, 0, 0);
+    lamp(LED_WHITE_R, LED_WHITE_G, LED_WHITE_B, 0, 0, 0);
     CHECK(led_asks_press() == 0 && led_red_up() == 0, "no press asked, no red");
     led_set(LED_SOLID_WHITE);           /* as the probe and a setup step write it */
     CHECK(led_asks_press() == 0 && led_red_up() == 0 && led_dark() == 0,
           "led_set's solid white: lit, no pulse, so no press asked and no red");
+    CHECK(target(1) == 200 && target(2) == 255 && target(3) == 255,
+          "led_set's solid white is red 200, green 255, blue 255");
 
     printf("E. the red flash\n");
     led_set(LED_FLASH_RED);
@@ -113,7 +130,7 @@ int main(void)
     lamp(0, 0, 0, 0, 0, 0);
     CHECK(led_dark() == 1, "nothing pulsing, every target at 0: dark");
     lamp(0, 0, 0, 1000, 0, 0);
-    CHECK(led_dark() == 0, "a pulsing channel between pulses (its target at 0) is not dark");
+    CHECK(led_dark() == 0, "a pulsing channel is not dark, whatever its target");
     lamp(0, 0, 40, 0, 0, 0);
     CHECK(led_dark() == 0, "one channel lit is not dark");
     {
@@ -139,7 +156,7 @@ int main(void)
           "the keeper writes the amber again (red and green pulsing: not dark, not the red, no press asked)");
     led_keep(LED_BREATHE_TEAL);
     CHECK(led_asks_press() == 0 && led_red_up() == 0 && led_dark() == 0, "another keeper leaves a light that stands");
-    lamp(255, 255, 255, 0, 0, 0);
+    lamp(LED_WHITE_R, LED_WHITE_G, LED_WHITE_B, 0, 0, 0);
     led_keep(LED_BREATHE_TEAL);
     CHECK(led_dark() == 0 && led_asks_press() == 0, "and leaves a controller's solid white as it is");
     led_release();
