@@ -158,6 +158,26 @@ int main(void)
         lamp(0, 0, 0, 0, 0, 0);
     }
 
+    printf("G2. the smoke clear's sky blue, as led_set writes it\n");
+    led_set(LED_SOLID_SKYBLUE);
+    CHECK(led_skyblue_up() == 1 && led_dark() == 0 && led_red_up() == 0 && led_asks_press() == 0,
+          "solid sky blue: lit, not the red, no press asked");
+    lamp(0, 128, 255, 0, 0, 0);         /* the levels the controllers leave standing */
+    CHECK(led_skyblue_up() == 1, "red 0, green 128, blue 255 and nothing pulsing reads as it");
+    lamp(0, 128, 255, 0, 340, 340);
+    CHECK(led_skyblue_up() == 0, "the same levels pulsing are another light");
+    lamp(LED_WHITE_R, LED_WHITE_G, LED_WHITE_B, 0, 0, 0);
+    CHECK(led_skyblue_up() == 0, "solid white is not it");
+    lamp(0, 0, 0, 0, 0, 0);
+    CHECK(led_skyblue_up() == 0, "and a dark button is not it");
+    {
+        char path[160];
+        snprintf(path, sizeof(path), "%s/button_led_3/pulse_on", root);
+        unlink(path);
+        CHECK(led_skyblue_up() == -1, "a channel that cannot be read: no answer");
+        lamp(0, 0, 0, 0, 0, 0);
+    }
+
     printf("H. a pattern its owner keeps\n");
     led_set(LED_BLINK_AMBER);           /* written once, as the enclosure wait writes it */
     led_set(LED_FLASH_RED);             /* the engine's flash stands over it */

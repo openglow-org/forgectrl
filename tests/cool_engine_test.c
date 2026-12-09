@@ -576,14 +576,20 @@ void flowrun_yield(const char *why)
 static int led_red, led_released, led_writes, motion_fault_stub;
 static int led_fast;                    /* the red standing is the fast one */
 static int led_unreadable;              /* the LED cannot be read */
+static int led_blue;                    /* the smoke clear's sky blue stands */
+static int led_other;                   /* a controller's light stands */
 void led_set(led_pattern_t p)
 {
     led_red = p == LED_FLASH_RED || p == LED_FLASH_RED_FAST;
     led_fast = p == LED_FLASH_RED_FAST;
+    led_blue = p == LED_SOLID_SKYBLUE;
+    led_other = 0;
     led_released = 0;
     led_writes++;
 }
-void led_release(void) { led_red = 0; led_released = 1; led_writes++; }
+void led_release(void) { led_red = 0; led_blue = 0; led_other = 0; led_released = 1; led_writes++; }
+int led_dark(void) { return led_unreadable ? -1 : !(led_red || led_blue || led_other); }
+int led_skyblue_up(void) { return led_unreadable ? -1 : led_blue; }
 int led_red_up(void) { return led_unreadable ? -1 : led_red; }
 int led_red_period(void)
 {
@@ -2307,6 +2313,7 @@ static void attention(loop_t *L)
     CHECK(cool_state == Cool_Smoke && !strcmp(pub_verdict, "ACK") && !pub_fire_ok && led_red &&
           strstr(doc, "\"notices\":[]") != NULL,
           "its cause gone during the smoke phase: ACK all the same, fire blocked, red, no notice");
+    CHECK(!led_blue, "and the red stands in the smoke clear, not the sky blue");
     CHECK(cool_attention_ack() == 0, "the acknowledgment takes it");
     close_session(L);
     run_idle_tick(L);
@@ -4436,6 +4443,67 @@ static void tick_until_phase(loop_t *L, cool_state_t want)
     }
 }
 
+/* The smoke clear's light: solid sky blue after a job with an armed window,
+ * through the smoke clear and no further, on a dark button only. */
+static void smoke_light(loop_t *L)
+{
+    printf("the smoke clear's light:\n");
+    close_session(L);
+    run_idle_tick(L);
+    CHECK(!led_blue, "a quiet machine: no sky blue");
+    kv[0] = "cool_temp_resume"; kv[1] = "10"; kv[2] = NULL;    /* the loop's 21 C keeps the thermal phase */
+    settle_and_open(L);
+    run_tick(L);
+    CHECK(!led_blue, "an armed session: none while it runs");
+    session_end_tick(L);
+    CHECK(cool_state == Cool_Smoke && !led_blue, "its end, the button dark on one pass: not yet");
+    run_idle_tick(L);
+    CHECK(cool_state == Cool_Smoke && led_blue, "dark on the next too: sky blue in the smoke clear");
+    int was = led_writes;
+    run_idle_tick(L);
+    CHECK(cool_state == Cool_Smoke && led_blue && led_writes == was, "a standing sky blue is not rewritten");
+    led_blue = 0;
+    led_other = 1;
+    was = led_writes;
+    run_idle_tick(L);
+    CHECK(cool_state == Cool_Smoke && led_other && led_writes == was, "a controller's light is left as it is");
+    led_other = 0;
+    run_idle_tick(L);
+    led_other = 1;                      /* a second light, one pass after the first went out */
+    run_idle_tick(L);
+    led_other = 0;
+    run_idle_tick(L);
+    CHECK(cool_state == Cool_Smoke && !led_blue, "dark for one pass between two lights: no sky blue");
+    run_idle_tick(L);
+    CHECK(cool_state == Cool_Smoke && led_blue, "and a button that stays dark shows it again");
+    tick_until_phase(L, Cool_Thermal);
+    CHECK(cool_state == Cool_Thermal && !led_blue && led_released, "the thermal phase: the button dark");
+    close_session(L);
+
+    /* The phase ends under a controller's light: not the engine's to put out. */
+    settle_and_open(L);
+    session_end_tick(L);
+    led_blue = 0;
+    led_other = 1;
+    was = led_writes;
+    tick_until_phase(L, Cool_Thermal);
+    CHECK(cool_state == Cool_Thermal && led_other && led_writes == was,
+          "a controller's light standing at the phase's end is left");
+    led_other = 0;
+    close_session(L);
+
+    /* A session whose window never opened has no smoke to clear. */
+    L->session = 1;
+    tick_unarmed_run(L);
+    tick_unarmed_run(L);
+    was = led_writes;
+    session_end_tick(L);
+    run_idle_tick(L);
+    CHECK(!led_blue && led_writes == was, "a session with no armed window: no sky blue");
+    kv[0] = NULL;
+    close_session(L);
+}
+
 /* The gates at their edges: each a rule the cases above reach only from
  * one side. The upstream sensor is pinned to a count (fix_up) where a
  * case needs a temperature exactly. */
@@ -5623,8 +5691,10 @@ int main(void)
     /* The engine's first tick, on the tree a final close of the pulse
      * device leaves (every holder of the laser latch holding). */
     printf("R0. a fresh engine releases the latch hold the final close left\n");
+    led_blue = 1;                           /* the smoke clear's light of the engine before this one */
     tick("idle", 0);
     CHECK(get_long("cnc/laser_latch_cooling") == 0, "the engine's own hold released at its first tick");
+    CHECK(!led_blue, "and a sky blue left on the button put out, no smoke clear running");
 
     printf("R1. the PIC's health in this log, beside the verdict its readings give\n");
     logbuf[0] = '\0';
@@ -6444,6 +6514,7 @@ int main(void)
     close_session(&L);
 
     attention(&L);
+    smoke_light(&L);
     report_indication();
     diag_keeps_attention(&L);
     phases(&L);

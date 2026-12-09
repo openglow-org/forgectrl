@@ -67,6 +67,9 @@ void led_set(led_pattern_t p)
     case LED_FLASH_RED_FAST:
         write_pattern(255, 0, 0, LED_FLASH_RED_FAST_MS, LED_FLASH_RED_FAST_MS, 160);
         break;
+    case LED_SOLID_SKYBLUE:
+        write_pattern(LED_SKYBLUE_R, LED_SKYBLUE_G, LED_SKYBLUE_B, 0, 0, 64);
+        break;
     case LED_OFF:
     default:                write_pattern(0, 0, 0, 0, 0, 64); break;
     }
@@ -131,6 +134,22 @@ int led_red_period(void)
     if (up != 1)
         return up;
     return rd_pulse(1);
+}
+
+/* The solid sky blue: nothing pulsing, the targets at its levels. One
+ * channel that cannot be read is no answer. */
+int led_skyblue_up(void)
+{
+    static const int rgb[3] = { LED_SKYBLUE_R, LED_SKYBLUE_G, LED_SKYBLUE_B };
+    int up = 1;
+    for (int ch = 1; ch <= 3; ch++) {
+        int p = rd_pulse(ch), t = rd_target(ch);
+        if (p < 0 || t < 0)
+            return -1;
+        if (p > 0 || t != rgb[ch - 1])
+            up = 0;
+    }
+    return up;
 }
 
 /* Dark: nothing pulsing, every target at 0. One channel that cannot be read

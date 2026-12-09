@@ -11,8 +11,9 @@
  * while it runs: breathing white while a job waits for the press that
  * unlocks it, solid white while the machine moves. So these are written
  * while the supervisor holds no controller, except the red flash, which
- * stands over any controller; led_release() turns the LED off and hands
- * it back. */
+ * stands over any controller, and the smoke clear's sky blue, which is
+ * written only to a dark button; led_release() turns the LED off and
+ * hands it back. */
 typedef enum {
     LED_OFF = 0,
     LED_BREATHE_TEAL,   /* "press me to accept" */
@@ -21,6 +22,7 @@ typedef enum {
     LED_SOLID_GREEN,    /* setup complete */
     LED_FLASH_RED,      /* firing is blocked and the panel says why */
     LED_FLASH_RED_FAST, /* the same, while a fail-tier cause stands */
+    LED_SOLID_SKYBLUE,  /* the smoke clear after a job runs */
 } led_pattern_t;
 
 /* The two red flashes' pulse_on (and pulse_off) in milliseconds: what
@@ -37,6 +39,12 @@ typedef enum {
 #define LED_WHITE_G 255
 #define LED_WHITE_B 255
 
+/* The smoke clear's sky blue: each channel's target. A controller that
+ * wants the button dark leaves a solid light at these levels standing. */
+#define LED_SKYBLUE_R 0
+#define LED_SKYBLUE_G 128
+#define LED_SKYBLUE_B 255
+
 void led_set(led_pattern_t p);
 void led_release(void);
 /* Whether the button is breathing white, whoever set it: 1 yes, 0 no, -1
@@ -49,6 +57,9 @@ int led_red_up(void);
  * LED_FLASH_RED_FAST_MS as led_set writes them), 0 when no red flash
  * stands, -1 unreadable. */
 int led_red_period(void);
+/* Whether the solid sky blue stands, no channel pulsing and the targets
+ * at its levels: 1 yes, 0 no, -1 unreadable. */
+int led_skyblue_up(void);
 /* Whether the button is dark, no channel pulsing and every target at 0:
  * 1 yes, 0 no, -1 unreadable. */
 int led_dark(void);

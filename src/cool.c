@@ -2349,6 +2349,36 @@ static char attn_reason[COOL_REASON_MAX];
 static double attn_at = 0.0;
 static double attn_cleared_at = 0.0;
 static int attn_lamp_up = 0;
+/* The smoke clear's light is up, or may be: a start finds whatever the
+ * engine ahead of it left, so the first pass outside a smoke clear puts
+ * out a sky blue that stands. */
+static int smoke_lamp_up = 1;
+
+/* The smoke clear's light: solid sky blue on the button while the phase
+ * runs after a job and nothing else wants the button. It is written only
+ * to a button that read dark on SMOKE_LAMP_DARK_TICKS passes in a row, so
+ * a controller's light and the red flash stand over it, the dark moment
+ * between two of a controller's lights (a print's run and its park) does
+ * not flash it, and it comes back once the button stays dark again. At
+ * the phase's end the engine puts out only its own: a button that does
+ * not read as the sky blue is another owner's and is left as it is. */
+#define SMOKE_LAMP_DARK_TICKS 2
+static int smoke_dark_ticks = 0;
+
+static void smoke_lamp(int want)
+{
+    if (want) {
+        smoke_dark_ticks = led_dark() == 1 ? smoke_dark_ticks + 1 : 0;
+        if (smoke_dark_ticks >= SMOKE_LAMP_DARK_TICKS)
+            led_set(LED_SOLID_SKYBLUE);
+        smoke_lamp_up = 1;
+    } else if (smoke_lamp_up) {
+        smoke_lamp_up = 0;
+        smoke_dark_ticks = 0;
+        if (led_skyblue_up() == 1)
+            led_release();
+    }
+}
 
 typedef struct {
     unsigned seq;
@@ -2560,6 +2590,9 @@ static void attention_tick(const char *verdict)
         if (led_red_up() != 0)
             led_release();
     }
+    /* A session with no armed window has a smoke clear of no length: the
+     * phase is over inside the tick that began it, ahead of this pass. */
+    smoke_lamp(cool_state == Cool_Smoke);
 }
 
 void cool_attention_state(cool_attention_t *a)
