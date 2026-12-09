@@ -59,9 +59,11 @@
 #include "hooks.h"
 #include "jobpost.h"
 #include "jobrun.h"
+#include "indication.h"
 #include "jobstream.h"
 #include "lease.h"
 #include "led.h"
+#include "sound.h"
 #include "logs.h"
 #include "paths.h"
 #include "peer.h"
@@ -791,6 +793,19 @@ static int valid_settle_s(const char *v)   { return valid_range(v, 0, 30); }
 /* The lid lamp's idle level (PWM 0-255; unset = 240). Applied live. */
 static int valid_lamp(const char *v)       { return valid_range(v, 0, 255); }
 
+/* The speaker's volume, a whole number 0-100 (unset = 60); 0 leaves only
+ * the siren, which plays at full level whatever this says. The player
+ * reads it at a play's start. */
+static int valid_volume(const char *v)
+{
+    if (!v[0] || strlen(v) > 3)
+        return 0;
+    for (const char *p = v; *p; p++)
+        if (*p < '0' || *p > '9')
+            return 0;
+    return atoi(v) <= 100;
+}
+
 /* Cloud-mode print pause: pulse ticks retraced (laser off) on the button
  * press, and the laser-off lead the resume runs before re-enabling
  * (unset = the factory's 2000 / 1950). The kernel reserves 32 KiB of
@@ -905,6 +920,7 @@ static const struct {
     { "laser_pulse_min_ticks",  valid_pulse_ticks, 0 },
     { "rail_settle_s",          valid_settle_s,    0 },
     { "lid_lamp_idle",          valid_lamp,        0 },
+    { "sound_volume",           valid_volume,      0 },
     { "cloud_pause_backtrack_ticks", valid_ticks,  0 },
     { "cloud_resume_lead_ticks",     valid_ticks,  0 },
     { "cloud_hold_max_s",            valid_hold_s, 0 },
@@ -1237,8 +1253,9 @@ static int cb_machine_status(const struct _u_request *req,
         return U_CALLBACK_COMPLETE;
     char body[3072], gates[128];
     cool_gates_off_json(gates, sizeof(gates));
-    char extra[160];
-    snprintf(extra, sizeof(extra), "\"gates_off\":%s", gates);
+    char extra[256], ind[96];
+    indication_json(ind, sizeof(ind));
+    snprintf(extra, sizeof(extra), "\"gates_off\":%s,%s", gates, ind);
     machine_status_json(body, sizeof(body), extra);
     ulfius_set_string_body_response(res, 200, body);
     ulfius_add_header_to_response(res, "Content-Type", "application/json");
@@ -2893,8 +2910,9 @@ static int cb_events(const struct _u_request *req, struct _u_response *res,
 /* ------------------------------------------------------------- cooling */
 
 /* Level-triggered job-state report from the active controller (~1 Hz).
- * Query/form parameters: mode=idle|run|cooldown, armed=0|1, and an
- * optional per-job run fan profile (air_assist, exhaust, intake). */
+ * Query/form parameters: mode=idle|run|cooldown, armed=0|1, an optional
+ * per-job run fan profile (air_assist, exhaust, intake), and what the
+ * controller's light says (lamp, why). */
 static int cb_cool_state(const struct _u_request *req,
                          struct _u_response *res, void *user_data)
 {
@@ -2946,7 +2964,15 @@ static int cb_cool_state(const struct _u_request *req,
             *lim_val[i] = d;
     }
 
-    int rc = cool_state_report_for(gen, mode, armed, duty[0], duty[1], duty[2], &lim);
+    /* What the controller's light says (indication.h): each word of the
+     * vocabulary or absent (off, no why). */
+    const char *lamp = setting_param(req, "lamp"), *why = setting_param(req, "why");
+    if (lamp && indication_lamp_parse(lamp) < 0)
+        return reply_error(res, 400, "lamp must be off, press, run, wait, act or alarm");
+    if (why && indication_why_parse(why) < 0)
+        return reply_error(res, 400, "why must be empty, arm, pause, cooling, feed, service, sender, mcode, "
+                                     "lid or alarm");
+    int rc = cool_state_report_for(gen, mode, armed, duty[0], duty[1], duty[2], &lim, lamp, why);
     if (rc == -2)
         return reply_error(res, 409, "the controller that sent the report has stopped");
     if (rc != 0)
@@ -4222,7 +4248,7 @@ static const char *const TEST_HOOKS[] = {
     "GF_LED_ROOT", "GF_CONSENT_LINGER_S", "GF_LENS_STEP_US", "GF_NOHUNT_MARKER", "GF_PAUSE_DIR",
     "GF_PRESS_DEBOUNCE_MS", "GF_PRESS_RES_S",
     "GF_PRESS_TIMEOUT_S", "GF_PROC_STAT", "GF_PULSE_DEV", "GF_REBOOT_FILE", "GF_RESET_HOLD_S",
-    "GF_RUN_DIR", "GF_RUN_END_GAP_MS", "GF_SLOT_LIST", "GF_SWITCH_DEV", "GF_SWITCH_WORD_FILE",
+    "GF_RUN_DIR", "GF_RUN_END_GAP_MS", "GF_SLOT_LIST", "GF_SOUND_DEV", "GF_SWITCH_DEV", "GF_SWITCH_WORD_FILE",
     "GF_SYSFS_ROOT", "GF_USERS_REPLAY", "GF_RELEASE_HTTP", "GF_SLOT_DIR", "GF_VERSION_FILE",
     "GF_THREAD_FAIL_FILE",
     "FORGECTRL_CURL", "FORGECTRL_EXT_INDEX_URL", "FORGECTRL_EXT_STAGE", "FORGECTRL_EXT_STATUS",
@@ -4298,6 +4324,7 @@ static void daemon_stop(struct _u_instance *inst, struct _u_instance *tls)
     jobrun_program_abort(none, sizeof(none));
     update_shutdown();          /* a slot write ends, its slot left marked incomplete */
     diag_shutdown();
+    sound_stop();               /* it reads the supervisor and the engine: before them */
     super_shutdown();
     senslog_stop();
     cool_shutdown();
@@ -4471,6 +4498,8 @@ int main(int argc, char **argv)
     events_gather = events_gather_state;
     events_switches = machine_switch_bits;
     events_init();
+    sound_switches = machine_switch_bits;
+    sound_start();          /* reads the engine and the supervisor: after both */
     mcode_init();
     senderout_init();
     status_senderout_json = senderout_json;

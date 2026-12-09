@@ -14,6 +14,7 @@
  * GF_LED_ROOT the LED class (/sys/class/leds), GF_IIO_ROOT the iio
  * devices the motion probe finds the head accelerometer among
  * (/sys/bus/iio/devices), GF_PULSE_DEV the pulse device (/dev/glowforge),
+ * GF_SOUND_DEV the sound device (/dev/glowforge_sound),
  * GF_GRBL_PORT the Grbl port the daemon's streamers dial
  * (23), GF_PROC_STAT the CPU counters (/proc/stat). Two change what the
  * daemon reads or how it moves: GF_SWITCH_WORD_FILE names a file holding

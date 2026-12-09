@@ -50,6 +50,7 @@ var FIELDS_BASE = [
   'xy_microsteps',
   'rail_settle_s',
   'lid_lamp_idle',
+  'sound_volume',
   'wifi_country',
   'gf_serial'
 ];

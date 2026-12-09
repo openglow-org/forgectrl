@@ -1452,6 +1452,38 @@ function attentionAck() {
     })
     .then(loadCool);
 }
+/* What the running controller's light says, when it holds a job for the
+ * operator, waits on the cooling, or stands in an alarm (/status
+ * indication); gone with that state. */
+var IND_TEXT = {
+  'act:sender':
+    'The job is held because the sender disconnected. Reconnect the sender and resume, or stop the job. ' +
+    'The button blinks amber.',
+  'act:mcode':
+    'The job is held because a package’s command failed or did not answer. Resume or stop it from the sender. ' +
+    'The button blinks amber.',
+  'act:service':
+    'The job is held because the cooling service stopped answering. It can be resumed once the service ' +
+    'answers again. The button blinks amber.',
+  'act:lid':
+    'The job is held with the lid open. Close the lid, then resume from the sender. The button blinks amber.',
+  wait:
+    'The job is waiting for the machine’s cooling. It goes on by itself, or asks for a press, when it can. ' +
+    'The button is solid amber.',
+  alarm: 'The controller is in an alarm. Clear it from the sender. The button is solid red.'
+};
+function renderIndication() {
+  var b = $('ind-banner'),
+    ind = M.indication || {},
+    a = CL && CL.attention,
+    key = ind.lamp === 'act' ? 'act:' + ind.why : ind.lamp,
+    t = IND_TEXT[key] || '';
+  if (!b) return;
+  /* Under a fault that stands, the fault's own banner says what a job the
+   * cooling engine holds is waiting for. */
+  if (a && a.standing && (key === 'wait' || key === 'act:service')) t = '';
+  setBanner(b, t ? '⚠ ' + esc(t) : '');
+}
 /* The faults that cleared on their own, and the warnings that block nothing
  * (the crash watch off, the supply's power-good dropped): nothing is
  * blocked, and they stand here until they are dismissed. */
@@ -1673,6 +1705,7 @@ function fill(force) {
   setF('xy_microsteps', S.xy_microsteps || '32');
   setF('rail_settle_s', S.rail_settle_s);
   setF('lid_lamp_idle', S.lid_lamp_idle);
+  setF('sound_volume', S.sound_volume);
   setF('wifi_country', S.wifi_country || '00');
   setF('gf_serial', S.gf_serial);
   if (fillForce) $('gf_password').value = '';
@@ -3151,6 +3184,7 @@ function loadMach() {
       lockApply();
       renderMotion();
       renderCooling();
+      renderIndication();
       renderSwitches();
       renderGfSvc();
       renderGrbl();

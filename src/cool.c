@@ -2338,7 +2338,9 @@ double cool_button_on_file_s(void)
  * lights nothing. Repeats of the last one are counted, not stacked. */
 static int attn_latched = 0;
 static int attn_live = 0;
+static int attn_live_fail = 0;          /* the live cause's verdict is the fail tier */
 static int attn_sticky = 0;             /* it takes the acknowledgment to end it */
+static int attn_fail_seen = 0;          /* a fail-tier cause was live under the latch as it stands */
 static int attn_was_armed = 0;
 static int attn_was_session = 0;        /* the engine was in a run session or its tail */
 static int attn_unwatched = 0;          /* a watch stood down with its pause tier standing */
@@ -2526,14 +2528,29 @@ static void attention_tick(const char *verdict)
     if (attn_live && !live)
         attn_cleared_at = wall_now;
     attn_live = live;
+    attn_live_fail = live && attn_fail_tier(verdict);
+    /* The latch keeps the name of the fault it was set for. A fail-tier
+     * cause that comes and goes under it is remembered beside it, to the
+     * acknowledgment, for the reader beside the engine. */
+    if (!attn_latched)
+        attn_fail_seen = 0;
+    else if (attn_live_fail)
+        attn_fail_seen = 1;
     attn_was_armed = eff_armed;
     attn_was_session = in_session;
     int want = attn_latched || motion;
+    /* The fast flash while a fail-tier cause stands; the slow one for
+     * everything else that wants the red (a live cause of the other
+     * verdicts, a cleared one that waits for the acknowledgment, a motion
+     * fault). */
+    int fast = attn_live_fail;
     pthread_mutex_unlock(&mu);
 
     if (want) {
-        if (led_red_up() != 1)
-            led_set(LED_FLASH_RED);
+        /* A red already at the wanted period is left alone: a rewrite
+         * restarts its period. */
+        if (led_red_period() != (fast ? LED_FLASH_RED_FAST_MS : LED_FLASH_RED_MS))
+            led_set(fast ? LED_FLASH_RED_FAST : LED_FLASH_RED);
         attn_lamp_up = 1;
     } else if (attn_lamp_up) {
         attn_lamp_up = 0;
@@ -2545,6 +2562,16 @@ static void attention_tick(const char *verdict)
     }
 }
 
+void cool_attention_state(cool_attention_t *a)
+{
+    pthread_mutex_lock(&mu);
+    a->standing = attn_latched;
+    a->live = attn_live;
+    a->live_fail = attn_live_fail;
+    a->sticky_fail = attn_latched && attn_sticky && (attn_fail_tier(attn_verdict) || attn_fail_seen);
+    pthread_mutex_unlock(&mu);
+}
+
 int cool_attention_ack(void)
 {
     pthread_mutex_lock(&mu);
@@ -2552,6 +2579,7 @@ int cool_attention_ack(void)
     if (rc == 0 && attn_latched) {
         attn_latched = 0;
         attn_sticky = 0;
+        attn_fail_seen = 0;
         /* Only the acknowledged fault's words go: another cause's stand. */
         if (!strcmp(pub_reason, attn_reason))
             pub_reason[0] = '\0';
@@ -4353,27 +4381,32 @@ unsigned cool_report_generation(void)
     return g;
 }
 
+/* The light the controller last reported (cool_report_indication), under
+ * mu, with the report. */
+static char rep_lamp[8] = "off";
+static char rep_why[12] = "";
+
 static int state_report(int checked, unsigned gen, const char *mode, int armed,
                         long air_assist, long exhaust, long intake,
-                        const cool_limits_t *lim);
+                        const cool_limits_t *lim, const char *lamp, const char *why);
 
 int cool_state_report(const char *mode, int armed,
                       long air_assist, long exhaust, long intake,
                       const cool_limits_t *lim)
 {
-    return state_report(0, 0, mode, armed, air_assist, exhaust, intake, lim);
+    return state_report(0, 0, mode, armed, air_assist, exhaust, intake, lim, NULL, NULL);
 }
 
 int cool_state_report_for(unsigned generation, const char *mode, int armed,
                           long air_assist, long exhaust, long intake,
-                          const cool_limits_t *lim)
+                          const cool_limits_t *lim, const char *lamp, const char *why)
 {
-    return state_report(1, generation, mode, armed, air_assist, exhaust, intake, lim);
+    return state_report(1, generation, mode, armed, air_assist, exhaust, intake, lim, lamp, why);
 }
 
 static int state_report(int checked, unsigned gen, const char *mode, int armed,
                         long air_assist, long exhaust, long intake,
-                        const cool_limits_t *lim)
+                        const cool_limits_t *lim, const char *lamp, const char *why)
 {
     int m;
     if (!strcmp(mode, "idle"))
@@ -4415,6 +4448,8 @@ static int state_report(int checked, unsigned gen, const char *mode, int armed,
         cool_limits_t none = {-1, -1, -1, -1, -1};
         rep_lim = none;
     }
+    snprintf(rep_lamp, sizeof(rep_lamp), "%s", lamp && lamp[0] ? lamp : "off");
+    snprintf(rep_why, sizeof(rep_why), "%s", why ? why : "");
     rep_at = now;
     pthread_mutex_unlock(&mu);
     if (!armed || opens)
@@ -4438,10 +4473,21 @@ void cool_controller_stopped(void)
     rep_at = -1.0;
     rep_mode = 0;
     rep_armed = 0;
+    snprintf(rep_lamp, sizeof(rep_lamp), "off");
+    rep_why[0] = '\0';
     rep_gen++;
     pthread_mutex_unlock(&mu);
     ack_withdraw();
     pthread_mutex_unlock(&pub_mu);
+}
+
+void cool_report_indication(char *lamp, size_t ln, char *why, size_t wn)
+{
+    pthread_mutex_lock(&mu);
+    int fresh = rep_at >= 0 && mono_s() - rep_at <= REPORT_TIMEOUT_S;
+    snprintf(lamp, ln, "%s", fresh ? rep_lamp : "off");
+    snprintf(why, wn, "%s", fresh ? rep_why : "");
+    pthread_mutex_unlock(&mu);
 }
 
 int cool_status_json(char *buf, size_t len)

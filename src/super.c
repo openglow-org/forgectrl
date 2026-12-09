@@ -2316,6 +2316,14 @@ int super_grbl_running(void)
     return super_grbl_pid() > 0;
 }
 
+int super_cloud_running(void)
+{
+    pthread_mutex_lock(&mu);
+    int cloud = child_pid > 0 && child_ctl == Ctl_Cloud;
+    pthread_mutex_unlock(&mu);
+    return cloud;
+}
+
 const char *super_ctl_agreed(void)
 {
     pthread_mutex_lock(&mu);

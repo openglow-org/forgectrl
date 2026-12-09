@@ -155,6 +155,10 @@ jobs:
         run: ./build/slotcalc_test
       - name: "led_test (the button LED's readers: the red flash and a breathing white told from a dark lamp, a solid white, and a red with another pattern under it)"
         run: ./build/led_test
+      - name: "indication_test (the running controller's light: the vocabulary, the GRBL state file's member, a file without it or past its age, the cloud client's report, no controller)"
+        run: ./build/indication_test
+      - name: "sound_test (the sound player: each rule and their priority, the repeats, the busy retry, the volume, the button's silence, the sounds against the reference, the device written whole)"
+        run: ./build/sound_test
       - name: "senslog_test (the sensors logger's records: exactly the golden file the bundle reader parses, the widest within a datagram, the job summary, the flight recorder's window, the beat's cadence, the clock step; the logger itself: the dump a stop writes, an unread switch device)"
         run: ./build/senslog_test
       - name: "senslog_read_test (the bundle reader parses the golden records, re-dates a boot's lines from its clock record, and writes the per-type tables)"

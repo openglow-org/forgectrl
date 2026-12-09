@@ -20,7 +20,16 @@ typedef enum {
     LED_BLINK_AMBER,    /* attention: the lid, an error, the reset hold */
     LED_SOLID_GREEN,    /* setup complete */
     LED_FLASH_RED,      /* firing is blocked and the panel says why */
+    LED_FLASH_RED_FAST, /* the same, while a fail-tier cause stands */
 } led_pattern_t;
+
+/* The two red flashes' pulse_on (and pulse_off) in milliseconds: what
+ * led_red_period() reads back of each. The kernel keeps a pulse period in
+ * steps of LED_PULSE_STEP_MS and reads it back rounded down to one, so each
+ * is a whole number of steps. */
+#define LED_PULSE_STEP_MS     20
+#define LED_FLASH_RED_MS      1000
+#define LED_FLASH_RED_FAST_MS 240
 
 /* The button's white, the factory firmware's: each channel's target. Every
  * writer of the button uses the same three levels. */
@@ -34,8 +43,12 @@ void led_release(void);
  * unreadable. A controller does that only while a job waits for the press,
  * and stops at the press, so this is the press the job waits for. */
 int led_asks_press(void);
-/* Whether the red flash stands: 1 yes, 0 no, -1 unreadable. */
+/* Whether the red flash stands, either one: 1 yes, 0 no, -1 unreadable. */
 int led_red_up(void);
+/* The standing red flash's pulse_on in milliseconds (LED_FLASH_RED_MS or
+ * LED_FLASH_RED_FAST_MS as led_set writes them), 0 when no red flash
+ * stands, -1 unreadable. */
+int led_red_period(void);
 /* Whether the button is dark, no channel pulsing and every target at 0:
  * 1 yes, 0 no, -1 unreadable. */
 int led_dark(void);

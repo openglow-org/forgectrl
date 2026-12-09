@@ -102,6 +102,7 @@ add_executable(forgectrl
   src/curverec.c
   src/font_hershey.c
   src/holds.c
+  src/indication.c
   src/jobpost.c
   src/jobrun.c
   src/jobstream.c
@@ -126,6 +127,7 @@ add_executable(forgectrl
   src/session.c
   src/sha256.c
   src/sheetid.c
+  src/sound.c
   src/stopsig.c
   src/tls.c
   src/tokens.c
@@ -336,6 +338,20 @@ target_compile_options(slotcalc_test PRIVATE -Wall -Wextra)
 # read as, beside a dark lamp and a solid white one.
 add_executable(led_test tests/led_test.c src/led.c)
 target_compile_options(led_test PRIVATE -Wall -Wextra)
+# The running controller's indication (indication.c with the real state-file
+# reader over a run directory of the test's own): the vocabulary, the GRBL
+# controller's member, a file without it or past its age, the cloud
+# client's report, no controller.
+add_executable(indication_test tests/indication_test.c src/indication.c src/jobstream.c src/fflog.c)
+target_compile_options(indication_test PRIVATE -Wall -Wextra)
+target_link_libraries(indication_test pthread m)
+# The sound player: its decision tick by tick on the test's clock (each
+# rule, their priority, the repeats, the busy retry, the volume, the
+# button's silence), the sounds against the reference, and the device a
+# regular file.
+add_executable(sound_test tests/sound_test.c src/sound.c src/settings.c src/fflog.c)
+target_compile_options(sound_test PRIVATE -Wall -Wextra)
+target_link_libraries(sound_test pthread m)
 # The button's ten-second hold on the clock, and its wait thread joined by
 # one caller alone (a fake clock, a fake switch device).
 add_executable(button_test tests/button_test.c)

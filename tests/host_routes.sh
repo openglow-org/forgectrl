@@ -50,7 +50,9 @@
 #   the page (its frame policy, the token, nothing external, the theme
 #     and the save bar, no dev bar, and none on the certificate page),
 #     /status's switches and its grbl block only
-#     while the controller runs, /cam/status, the dose-curve reads, and
+#     while the controller runs, /status's indication from the state file
+#     (off without it), the report channel's light refused outside its
+#     words, /cam/status, the dose-curve reads, and
 #     the controller's settings store in the data directory
 #   scoped tokens: each refused a route it was not given, and neither
 #     in the list nor in the store (mode 0600)
@@ -552,6 +554,13 @@ refused "laser_disarm_s=99999" -d laser_disarm_s=99999
 refused "pulse_reject_threshold_bytes=2000000000" -d pulse_reject_threshold_bytes=2000000000
 refused "a key that is no setting" -d no_such_key_hostroutes=1
 for v in 256 -1 bright; do refused "lid_lamp_idle=$v" -d lid_lamp_idle=$v; done
+for v in 101 -1 5.5 loud; do refused "sound_volume=$v" -d sound_volume=$v; done
+expect 200 "$(post /settings "$TOKEN" -d sound_volume=0)" "sound_volume=0 is 200"
+expect 0 "$(curl -s -H "X-ForgeFIRM-Token: $TOKEN" "$URL/settings" | python3 -c 'import json, sys; print(json.load(sys.stdin)["sound_volume"])')" \
+    "and GET /settings reads it back"
+expect 200 "$(post '/settings?sound_volume=' "$TOKEN")" "an empty sound_volume is 200"
+cmp -s "$T/conf.before" "$CONF" && ok "the key is gone: the file is as it was before" \
+    || bad "the cleared sound_volume left the file as: $(cat "$CONF")"
 # A number padded past 16 characters is no value, whatever it parses to:
 # every reader takes the value whole or not at all.
 refused "a padded cool_fire_q1_critical" -d cool_fire_q1_critical=0000000000000000688
@@ -673,6 +682,26 @@ grbl_block() {
         "$T/status.json" 2>&1
 }
 expect Idle "$(grbl_block)" "with the controller running, /status carries the grbl block"
+# The controller's light: /status carries the state file's indication.
+indication() {
+    curl -s -o "$T/status.json" "$URL/status"
+    python3 -c 'import json, sys; i = json.load(open(sys.argv[1])).get("indication") or {}; print("%s|%s" % (i.get("lamp"), i.get("why")))' \
+        "$T/status.json" 2>&1
+}
+expect 'off|' "$(indication)" "a state file without the indication: /status says off"
+python3 - "$T/run/grbl.state" <<'EOF'
+import json, sys, time
+json.dump({'ts_mono': round(time.monotonic(), 3), 'state': 'Idle', 'sender': False,
+           'laser': {'model': 'density'}, 'modals': {},
+           'indication': {'lamp': 'act', 'why': 'sender'}}, open(sys.argv[1], 'w'),
+          separators=(',', ':'))
+EOF
+expect 'act|sender' "$(indication)" "with it, /status carries the controller's indication"
+# The report channel's light: a word outside the vocabulary is refused.
+light() { curl -s -o "$T/body" -w '%{http_code}' -X POST -H "X-ForgeFIRM-Report: $SEC" -d mode=idle "$@" "$URL/cool/state"; }
+expect 400 "$(light -d lamp=blink)" "a report with lamp=blink is 400"
+expect 400 "$(light -d lamp=act -d why=door)" "a report with why=door is 400"
+expect 200 "$(light -d lamp=act -d why=sender)" "a report with lamp=act and why=sender is 200"
 code=$(curl -s -o "$T/body" -w '%{http_code}' "$URL/cam/status")
 expect '200|True' "$code|$(python3 -c 'import json, sys; print("running" in json.load(open(sys.argv[1])))' "$T/body" 2>&1)" \
     "GET /cam/status is 200 with running"

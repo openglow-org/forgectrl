@@ -120,6 +120,8 @@ int super_gated(char *why, size_t len);
  * alive: the gate for echoing the controller's published state files
  * (a dead controller's files must read as absent, not as truth). */
 int super_grbl_running(void);
+/* True while the cloud client's process is alive. */
+int super_cloud_running(void);
 /* "grbl" or "cloud" while that controller's process is alive and it is
  * the stored mode's; NULL with no controller, or when what runs is not
  * what the mode says (a switch under way). The extension holds' reader

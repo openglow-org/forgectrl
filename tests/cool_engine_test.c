@@ -574,10 +574,21 @@ void flowrun_yield(const char *why)
 }
 /* The button as the engine sees it, and the supervisor's motion check. */
 static int led_red, led_released, led_writes, motion_fault_stub;
+static int led_fast;                    /* the red standing is the fast one */
 static int led_unreadable;              /* the LED cannot be read */
-void led_set(led_pattern_t p) { led_red = p == LED_FLASH_RED; led_released = 0; led_writes++; }
+void led_set(led_pattern_t p)
+{
+    led_red = p == LED_FLASH_RED || p == LED_FLASH_RED_FAST;
+    led_fast = p == LED_FLASH_RED_FAST;
+    led_released = 0;
+    led_writes++;
+}
 void led_release(void) { led_red = 0; led_released = 1; led_writes++; }
 int led_red_up(void) { return led_unreadable ? -1 : led_red; }
+int led_red_period(void)
+{
+    return led_unreadable ? -1 : !led_red ? 0 : led_fast ? LED_FLASH_RED_FAST_MS : LED_FLASH_RED_MS;
+}
 int super_motion_fault(void) { return motion_fault_stub; }
 /* The supervisor's agreed controller, as a case sets it (P); holds_test
  * and holds_wire_test judge the markers' modes themselves. */
@@ -2208,6 +2219,7 @@ static void attention(loop_t *L)
     run_tick(L);
     run_tick(L);
     CHECK(!strcmp(pub_verdict, "SENSOR") && led_red, "a blocking failure flashes red");
+    CHECK(!led_fast, "a live SENSOR is the slow flash");
     CHECK(cool_attention_ack() == -1, "an acknowledgment does not end a failure that stands");
     CHECK(led_red, "the red stays");
 
@@ -2303,10 +2315,23 @@ static void attention(loop_t *L)
     /* A job-ending failure: the session's end clears its verdict, and it blocks the next job. */
     kv[0] = "cool_temp_max"; kv[1] = "18"; kv[2] = "cool_temp_resume"; kv[3] = "16";
     kv[4] = "cool_temp_critical_c"; kv[5] = "20"; kv[6] = NULL;
+    motion_fault_stub = 1;              /* the slow red stands when the fail tier comes */
+    run_idle_tick(L);
+    CHECK(led_red && !led_fast, "a motion fault is the slow flash");
     settle_and_open(L);
     run_tick(L);
     run_tick(L);
     CHECK(!strcmp(pub_verdict, "CRITICAL") && led_red, "the fail tier flashes red");
+    CHECK(led_fast, "a live fail-tier cause turns the slow red into the fast one");
+    cool_attention_t as;
+    cool_attention_state(&as);
+    CHECK(as.standing && as.live && as.live_fail && as.sticky_fail,
+          "the attention a reader beside the engine sees: standing, live, fail tier, sticky");
+    motion_fault_stub = 0;
+    was = led_writes;
+    run_tick(L);
+    run_tick(L);
+    CHECK(led_fast && led_writes == was, "a standing fast flash is not rewritten");
     CHECK(attn_latched && attn_sticky, "CRITICAL is the fail tier: it takes the acknowledgment, its window still open");
     CHECK(verdict_has("\"ack_wait\":false"), "while its cause stands nothing waits for the acknowledgment yet");
     kv[0] = NULL;
@@ -2318,6 +2343,10 @@ static void attention(loop_t *L)
     CHECK(verdict_has("\"ack_wait\":true"), "and the verdict file's ack_wait says so");
     CHECK(!pub_hold, "and motion free");
     CHECK(led_red, "the red stays");
+    CHECK(!led_fast, "its cause gone, waiting for the acknowledgment: the slow flash");
+    cool_attention_state(&as);
+    CHECK(as.standing && !as.live && !as.live_fail && as.sticky_fail,
+          "and the reader sees it sticky for the fail tier, not live");
     cool_status_json(doc, sizeof(doc));
     CHECK(strstr(doc, "\"standing\":true,\"live\":false,\"verdict\":\"CRITICAL\"") != NULL,
           "the panel sees it standing, not live, by name");
@@ -2331,6 +2360,38 @@ static void attention(loop_t *L)
     run_idle_tick(L);
     CHECK(!strcmp(pub_verdict, "OK") && pub_fire_ok && !led_red && led_released, "OK, fire free, the red out");
     CHECK(verdict_has("\"ack_wait\":false"), "and ack_wait is false again");
+    cool_attention_state(&as);
+    CHECK(!as.standing && !as.sticky_fail, "and the reader sees nothing standing");
+
+    /* A fail-tier cause that comes and goes under an older fault still
+       waiting for its acknowledgment: the latch keeps the older fault's
+       name, and the reader beside the engine sees the fail tier until the
+       acknowledgment, and not after it. */
+    attn_latched = attn_sticky = 1;
+    snprintf(attn_verdict, sizeof(attn_verdict), "SENSOR");
+    cool_attention_state(&as);
+    CHECK(as.standing && !as.sticky_fail, "an older fault waiting for its acknowledgment is not the fail tier");
+    kv[0] = "cool_temp_max"; kv[1] = "18"; kv[2] = "cool_temp_resume"; kv[3] = "16";
+    kv[4] = "cool_temp_critical_c"; kv[5] = "20"; kv[6] = NULL;
+    settle_and_open(L);
+    run_tick(L);
+    run_tick(L);
+    cool_attention_state(&as);
+    CHECK(!strcmp(attn_verdict, "SENSOR") && as.live_fail && as.sticky_fail,
+          "a fail-tier cause live under it: the latch keeps the older name, the reader sees the fail tier");
+    kv[0] = NULL;
+    close_session(L);
+    run_idle_tick(L);
+    cool_attention_state(&as);
+    CHECK(as.standing && !as.live_fail && as.sticky_fail && !strcmp(attn_verdict, "SENSOR"),
+          "that cause gone, the reader still sees the fail tier waiting for the acknowledgment");
+    CHECK(cool_attention_ack() == 0, "the acknowledgment takes it");
+    attn_latched = attn_sticky = 1;     /* the next older fault, standing by itself */
+    cool_attention_state(&as);
+    CHECK(!as.sticky_fail, "and the next fault to stand does not inherit it");
+    attn_latched = attn_sticky = 0;
+    run_idle_tick(L);
+    CHECK(!strcmp(pub_verdict, "OK") && !led_red, "the machine is free again");
     cool_status_json(doc, sizeof(doc));
     CHECK(cleared_notices() == 0, "an acknowledged failure leaves no notice");
     cool_status_json(doc, sizeof(doc));
@@ -2444,6 +2505,35 @@ static void attention(loop_t *L)
     led_unreadable = 0;
     CHECK(led_released, "a flash that cannot be read back is put out");
     attn_keep = 0;
+}
+
+/* The controller's light, held with its report (POST /cool/state's lamp and
+ * why): absent reads as off; stored with the report; gone when the report
+ * is older than the report timeout, and when the controller stops. */
+static void report_indication(void)
+{
+    char lamp[8], why[12];
+    printf("the controller's light, held with its report:\n");
+    cool_controller_stopped();
+    unsigned gen = cool_report_generation();
+    CHECK(cool_state_report_for(gen, "run", 0, -1, -1, -1, NULL, NULL, NULL) == 0, "a report without the light");
+    cool_report_indication(lamp, sizeof(lamp), why, sizeof(why));
+    CHECK(!strcmp(lamp, "off") && !why[0], "reads as off, no why");
+    CHECK(cool_state_report_for(gen, "run", 0, -1, -1, -1, NULL, "act", "sender") == 0, "a report with it");
+    cool_report_indication(lamp, sizeof(lamp), why, sizeof(why));
+    CHECK(!strcmp(lamp, "act") && !strcmp(why, "sender"), "is held: act, sender");
+    fake_now += REPORT_TIMEOUT_S + 1.0;
+    cool_report_indication(lamp, sizeof(lamp), why, sizeof(why));
+    CHECK(!strcmp(lamp, "off") && !why[0], "a report past the timeout reads as off");
+    CHECK(cool_state_report_for(gen, "run", 0, -1, -1, -1, NULL, "wait", "cooling") == 0, "a fresh report");
+    cool_controller_stopped();
+    cool_report_indication(lamp, sizeof(lamp), why, sizeof(why));
+    CHECK(!strcmp(lamp, "off") && !why[0], "its controller stopped: off");
+    CHECK(cool_state_report_for(gen, "run", 0, -1, -1, -1, NULL, "act", "lid") == -2,
+          "and a report under the stopped controller's generation stores nothing");
+    cool_report_indication(lamp, sizeof(lamp), why, sizeof(why));
+    CHECK(!strcmp(lamp, "off"), "the light with it");
+    cool_state_report("idle", 0, -1, -1, -1, NULL);
 }
 
 /* A lid IR read that fails under a standing FLAME: the hold stands, nothing
@@ -6354,6 +6444,7 @@ int main(void)
     close_session(&L);
 
     attention(&L);
+    report_indication();
     diag_keeps_attention(&L);
     phases(&L);
     gate_ceiling(&L);

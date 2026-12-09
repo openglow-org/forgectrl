@@ -258,6 +258,13 @@ var HELP = {
       'Brightness of the lid lamp while the machine is idle; applied immediately, at every start, and after a mode switch. Cloud mode drives the lamp itself while it runs. 0 is dark.'
     ]
   },
+  sound: {
+    t: 'Speaker',
+    d: 'usage/settings/',
+    p: [
+      'How loud the machine’s sounds are: a job held for you, a job waiting on cooling, a fault. Applied immediately. 0 turns them off, except the siren for a fire, a crash or another serious fault, which always plays at full volume until the fault is acknowledged. A press of the button silences a fault’s sound; the button keeps flashing red.'
+    ]
+  },
   wizards: {
     t: 'The setup checks',
     d: 'usage/setup/',

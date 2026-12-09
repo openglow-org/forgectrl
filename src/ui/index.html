@@ -89,6 +89,7 @@
         &middot; <a href="#" onclick="dismissSetupBanner(); return false;" data-nolock="1">Dismiss</a>
       </div>
       <div id="attn-banner" class="banner banner-bad" style="display: none"></div>
+      <div id="ind-banner" class="banner" style="display: none"></div>
       <div id="notice-banner" class="banner" style="display: none"></div>
       <section id="s-status">
         <div id="gate-banner" class="banner banner-bad" style="display: none"></div>
@@ -541,6 +542,13 @@
               <div class="frow">
                 <label for="lid_lamp_idle">Idle level<span class="u">0-255</span></label
                 ><input class="form-control form-control-sm" id="lid_lamp_idle" inputmode="numeric" placeholder="240" />
+              </div>
+            </div>
+            <div>
+              <h3>Speaker<button class="hlp" data-help="sound" data-nolock="1" type="button">?</button></h3>
+              <div class="frow">
+                <label for="sound_volume">Volume<span class="u">0-100</span></label
+                ><input class="form-control form-control-sm" id="sound_volume" inputmode="numeric" placeholder="60" />
               </div>
             </div>
           </div>

@@ -430,7 +430,7 @@ SETTINGS_KEYS = (
     'laser_dose_curve', 'laser_corner_gamma', 'lens_hall_edge_z_mm', 'lens_park_z_mm',
     'lens_stop_below_steps', 'lens_stop_above_steps', 'tray_offset_mm',
     'laser_pulse_ticks',
-    'laser_pulse_min_ticks', 'rail_settle_s', 'lid_lamp_idle',
+    'laser_pulse_min_ticks', 'rail_settle_s', 'lid_lamp_idle', 'sound_volume',
     'cloud_pause_backtrack_ticks', 'cloud_resume_lead_ticks',
     'cloud_hold_max_s', 'pulse_warn_threshold_bytes',
     'pulse_reject_threshold_bytes', 'lid_policy',
@@ -839,6 +839,10 @@ class Mock:
         self.press_refuse = False       # the next press start is refused, a job named
         self.press_ended = False        # the take answers that this browser's request ended
         self.cool_demo = os.environ.get('GF_MOCK_COOL', '')
+        # GF_MOCK_LAMP picks what the running controller's light says, as
+        # lamp or lamp:why (act:sender, wait, alarm); unset, off.
+        lamp, _, why = os.environ.get('GF_MOCK_LAMP', 'off').partition(':')
+        self.indication = {'lamp': lamp or 'off', 'why': why}
         self.notices_seen = 0           # the notices dismissed: every seq up to this one
         # The setup record (GET /wiz): the mock starts with the setup complete
         # unless GF_MOCK_FIRST_RUN=1, so the panel is what the dev server
@@ -1607,6 +1611,8 @@ class Mock:
                 out['grbl'] = grbl
             if k == 'switches':
                 out['gates_off'] = self.gates_off()
+                running = self.controller == 'running'
+                out['indication'] = self.indication if running else {'lamp': 'off', 'why': ''}
             out[k] = v
         return out
 

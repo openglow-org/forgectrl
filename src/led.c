@@ -63,7 +63,10 @@ void led_set(led_pattern_t p)
     case LED_SOLID_WHITE:   write_pattern(LED_WHITE_R, LED_WHITE_G, LED_WHITE_B, 0, 0, 64); break;
     case LED_BLINK_AMBER:   write_pattern(255, 110, 0, 350, 350, 160); break;
     case LED_SOLID_GREEN:   write_pattern(0, 255, 40, 0, 0, 64); break;
-    case LED_FLASH_RED:     write_pattern(255, 0, 0, 1000, 1000, 160); break;
+    case LED_FLASH_RED:     write_pattern(255, 0, 0, LED_FLASH_RED_MS, LED_FLASH_RED_MS, 160); break;
+    case LED_FLASH_RED_FAST:
+        write_pattern(255, 0, 0, LED_FLASH_RED_FAST_MS, LED_FLASH_RED_FAST_MS, 160);
+        break;
     case LED_OFF:
     default:                write_pattern(0, 0, 0, 0, 0, 64); break;
     }
@@ -119,6 +122,15 @@ int led_red_up(void)
     if (p[0] < 0 && p[1] < 0 && p[2] < 0)
         return -1;
     return p[0] > 0 && p[1] <= 0 && p[2] <= 0 && rd_target(2) <= 0 && rd_target(3) <= 0;
+}
+
+/* Which red: the red channel's pulse_on, read once the red stands. */
+int led_red_period(void)
+{
+    int up = led_red_up();
+    if (up != 1)
+        return up;
+    return rd_pulse(1);
 }
 
 /* Dark: nothing pulsing, every target at 0. One channel that cannot be read

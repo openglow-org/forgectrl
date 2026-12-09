@@ -120,9 +120,18 @@ int cool_state_report(const char *mode, int armed,
  * controller that has since stopped or been reaped stores nothing (-2):
  * the stop's forgetting stands. Otherwise as cool_state_report. */
 unsigned cool_report_generation(void);
+/* lamp and why: what the controller's light says (indication.h), held
+ * with the report; NULL or empty reads as "off" and no why. The caller
+ * has checked them against the vocabulary. */
 int cool_state_report_for(unsigned generation, const char *mode, int armed,
                           long air_assist, long exhaust, long intake,
-                          const cool_limits_t *lim);
+                          const cool_limits_t *lim, const char *lamp, const char *why);
+
+/* The light the running controller last reported with its job state
+ * (POST /cool/state's lamp and why): "off" and no why with no report, once
+ * the controller stopped (cool_controller_stopped), or when the report is
+ * older than the engine's report timeout. */
+void cool_report_indication(char *lamp, size_t ln, char *why, size_t wn);
 
 /* Engine state as JSON (verdict, temps, phase, last report age, the
  * effective limits and the per-fan gate states) for the UI and bench
@@ -137,6 +146,18 @@ int cool_status_json(char *buf, size_t len);
 /* The operator's acknowledgment of a failure the panel shows. Returns 0, or
  * -1 while its cause still stands: the red flash stays until that is gone. */
 int cool_attention_ack(void);
+
+/* The operator's attention as the engine holds it, for a reader beside the
+ * engine (the sound player): standing (latched until it clears or is
+ * acknowledged), live (its cause stands), live_fail (live, and the
+ * verdict is the fail tier: FIRE, CRASH, EMISSION, AIRFLOW, CRITICAL),
+ * sticky_fail (the latch stands for a fail-tier verdict, or a fail-tier
+ * cause was live under it, and it waits for the
+ * acknowledgment). Read under the engine's lock, as cool_armed is. */
+typedef struct {
+    int standing, live, live_fail, sticky_fail;
+} cool_attention_t;
+void cool_attention_state(cool_attention_t *a);
 
 /* Dismiss the notices of faults that cleared on their own, up to and including
  * this sequence number (the panel's last one shown). */

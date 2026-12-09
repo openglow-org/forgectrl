@@ -17,7 +17,9 @@
  *   D. solid white, as a controller writes it while the machine moves,
  *      its targets read back as the kernel settles them, and as led_set
  *      writes it: neither
- *   E. the red flash, as led_set writes it: the red, and no press asked
+ *   E. the red flash, as led_set writes it: the red, and no press asked;
+ *      the fast red flash the same, each read back by its own period
+ *      (led_red_period, which the engine compares before a rewrite)
  *   F. another pattern's green and blue left lit under a pulsing red: not
  *      the red
  */
@@ -38,12 +40,12 @@ static int failures;
 static char root[] = "/tmp/led-test-XXXXXX";
 static const char *const attrs[] = { "target", "speed", "pulse_on", "pulse_off" };
 
-/* One channel's target as it reads, or -1. */
-static int target(int ch)
+/* One channel's attribute as it reads, or -1. */
+static int get(int ch, const char *attr)
 {
     char path[160];
     int val = -1;
-    snprintf(path, sizeof(path), "%s/button_led_%d/target", root, ch);
+    snprintf(path, sizeof(path), "%s/button_led_%d/%s", root, ch, attr);
     FILE *f = fopen(path, "r");
     if (f) {
         if (fscanf(f, "%d", &val) != 1)
@@ -52,6 +54,7 @@ static int target(int ch)
     }
     return val;
 }
+#define target(ch) get(ch, "target")
 
 static void put(int ch, const char *attr, int val)
 {
@@ -118,9 +121,20 @@ int main(void)
     CHECK(led_red_up() == 1, "the red stands");
     CHECK(led_asks_press() == 0, "and asks for no press");
 
+    CHECK(led_red_period() == LED_FLASH_RED_MS, "the slow red reads its period");
+    led_set(LED_FLASH_RED_FAST);
+    CHECK(target(1) == 255 && target(2) == 0 && target(3) == 0, "the fast red is red 255 alone");
+    CHECK(get(1, "pulse_on") == 240 && get(1, "pulse_off") == 240 && get(1, "speed") == 160,
+          "pulsing 240 ms on, 240 ms off, speed 160");
+    CHECK(LED_FLASH_RED_MS % LED_PULSE_STEP_MS == 0 && LED_FLASH_RED_FAST_MS % LED_PULSE_STEP_MS == 0,
+          "each red period is a whole number of the kernel's steps, so it reads back as written");
+    CHECK(led_red_up() == 1 && led_asks_press() == 0, "the fast red is the red too, and asks for no press");
+    CHECK(led_red_period() == LED_FLASH_RED_FAST_MS, "and reads its own period");
+
     printf("F. green and blue left lit under a pulsing red\n");
     lamp(255, 255, 255, 1000, 0, 0);
     CHECK(led_red_up() == 0 && led_asks_press() == 0, "not the red, and no press asked");
+    CHECK(led_red_period() == 0, "and no red's period");
 
     /* The red flash stands over every pattern forgectrl writes and leaves
      * the button dark when it ends, so the owner of a pattern written once
