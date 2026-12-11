@@ -258,6 +258,13 @@ var HELP = {
       'Brightness of the lid lamp while the machine is idle; applied immediately, at every start, and after a mode switch. Cloud mode drives the lamp itself while it runs. 0 is dark.'
     ]
   },
+  lidcam: {
+    t: 'Lid camera',
+    d: 'usage/settings/',
+    p: [
+      'Turns the lid camera picture when it shows reversed. Applied immediately. Only the 8 MP lid camera follows these; the 5 MP camera always shows its picture the normal way.'
+    ]
+  },
   sound: {
     t: 'Speaker',
     d: 'usage/settings/',

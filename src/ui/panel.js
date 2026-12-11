@@ -1705,6 +1705,8 @@ function fill(force) {
   setF('xy_microsteps', S.xy_microsteps || '32');
   setF('rail_settle_s', S.rail_settle_s);
   setF('lid_lamp_idle', S.lid_lamp_idle);
+  setF('lid_cam_mirror', S.lid_cam_mirror || '0');
+  setF('lid_cam_flip', S.lid_cam_flip || '0');
   setF('sound_volume', S.sound_volume);
   setF('wifi_country', S.wifi_country || '00');
   setF('gf_serial', S.gf_serial);

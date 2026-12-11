@@ -181,4 +181,7 @@ void cam_lamp_apply_idle(void);
  * the reap and the safing run on, never waits behind one). */
 int cam_lamp_try_apply_idle(void);
 
+/* Apply lid_cam_mirror and lid_cam_flip to an OV8856 lid camera now. */
+void cam_lid_orient_apply(void);
+
 #endif

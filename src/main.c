@@ -920,6 +920,8 @@ static const struct {
     { "laser_pulse_min_ticks",  valid_pulse_ticks, 0 },
     { "rail_settle_s",          valid_settle_s,    0 },
     { "lid_lamp_idle",          valid_lamp,        0 },
+    { "lid_cam_mirror",         valid_bool,        0 },
+    { "lid_cam_flip",           valid_bool,        0 },
     { "sound_volume",           valid_volume,      0 },
     { "cloud_pause_backtrack_ticks", valid_ticks,  0 },
     { "cloud_resume_lead_ticks",     valid_ticks,  0 },
@@ -2128,6 +2130,8 @@ static int cb_settings_post(const struct _u_request *req,
         apply_wifi(1);
     if (setting_param(req, "lid_lamp_idle"))
         cam_lamp_apply_idle();
+    if (setting_param(req, "lid_cam_mirror") || setting_param(req, "lid_cam_flip"))
+        cam_lid_orient_apply();
     if (restart_grbl) {
         /* Idle by the gate above: the supervisor stops the controller the
          * deliberate way (its safed exit) and starts it again with the new

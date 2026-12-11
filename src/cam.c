@@ -894,27 +894,62 @@ static int ctrls_ov5648(const char *subdev, cam_id_t cam)
 /* The OV8856 driver exposes a different set: exposure counts whole lines
  * (it shifts into the 1/16-line register itself) and is capped by the frame
  * length - 2482 lines in the 3264x2448 mode - analog gain is 128 = 1x,
- * and there are no auto-exposure, auto-gain or white-balance controls to
- * switch off, so the sensor comes up manual. The flips are still forced off
- * for the same reason as the OV5648.
+ * the red and blue balance gains are 1024 = 1x, and there are no automatic
+ * modes to switch off, so the sensor comes up manual.
  *
- * UNPROVEN: these are the OV5648 defaults translated into the OV8856's
- * units - the same fraction of the frame (76%) and the same gain multiple
- * (3.1x lid, 12.5x head). They are a starting point for setup on a
- * real 8 MP machine, not measured values, and the driver publishes no
- * red/blue balance controls at all, so white balance is uncorrected. */
+ * The lid values are measured on the bench reference fitted with an OV8856
+ * module, a white sheet on the bed under the lid lamp: the sheet reads
+ * neutral and nothing clips. UNPROVEN: the head exposure and gain are the
+ * OV5648 defaults translated into the OV8856's units (the same fraction of
+ * the frame and the same gain multiple), and the head shares the lid's
+ * balance gains; neither is measured. */
+static int orient_ov8856(const char *subdev, cam_id_t cam);
+
 static int ctrls_ov8856(const char *subdev, cam_id_t cam)
 {
     static const struct { int exposure, gain; } d[2] = {
-        [CAM_LID]  = { 1886,  400 },
+        [CAM_LID]  = { 1450,  128 },
         [CAM_HEAD] = { 1886, 1600 },
     };
 
     if (run("v4l2-ctl -d %s -c exposure=%d -c analogue_gain=%d"
-            " -c digital_gain=1024",
+            " -c digital_gain=1024 -c red_balance=1490 -c blue_balance=1760",
             subdev, d[cam].exposure, d[cam].gain))
         return -1;
-    return 0;
+    return orient_ov8856(subdev, cam);
+}
+
+/* The OV8856's own flips pass through the IPU CSI and keep the Bayer order,
+ * so they set the lid picture's orientation. The sensor mirror is on by
+ * default: with the software mirror (debayer) that gives the picture as
+ * seen from above on the bench reference's OV8856 module. Settings
+ * lid_cam_mirror and lid_cam_flip (1 = reversed) turn the picture for a
+ * camera mounted the other way. The head's flips stay off. */
+static int orient_ov8856(const char *subdev, cam_id_t cam)
+{
+    int hflip = 0, vflip = 0;
+
+    if (cam == CAM_LID) {
+        hflip = !settings_get_bool("lid_cam_mirror", 0);
+        vflip = settings_get_bool("lid_cam_flip", 0);
+    }
+    return run("v4l2-ctl -d %s -c horizontal_flip=%d -c vertical_flip=%d",
+               subdev, hflip, vflip);
+}
+
+/* A change of lid_cam_mirror or lid_cam_flip, applied at once: the sensor
+ * takes a flip while it streams, and holds one set while it is stopped
+ * until its next start. A lid camera that is no OV8856 is left alone. */
+void cam_lid_orient_apply(void)
+{
+    char sensor[64], subdev[64];
+
+    pthread_mutex_lock(&eng.ctl);
+    if (!sensor_entity(camdefs[CAM_LID].bus, sensor, sizeof(sensor)) &&
+        profile_for(sensor) && profile_for(sensor)->ctrls == ctrls_ov8856 &&
+        !run_read(subdev, sizeof(subdev), "media-ctl -e '%s'", sensor))
+        (void)orient_ov8856(subdev, CAM_LID);
+    pthread_mutex_unlock(&eng.ctl);
 }
 
 static int configure_sensor(const char *sensor, const struct sensor_profile *p,

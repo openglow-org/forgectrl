@@ -554,6 +554,7 @@ refused "laser_disarm_s=99999" -d laser_disarm_s=99999
 refused "pulse_reject_threshold_bytes=2000000000" -d pulse_reject_threshold_bytes=2000000000
 refused "a key that is no setting" -d no_such_key_hostroutes=1
 for v in 256 -1 bright; do refused "lid_lamp_idle=$v" -d lid_lamp_idle=$v; done
+for k in lid_cam_mirror lid_cam_flip; do refused "$k=2" -d $k=2; done
 for v in 101 -1 5.5 loud; do refused "sound_volume=$v" -d sound_volume=$v; done
 expect 200 "$(post /settings "$TOKEN" -d sound_volume=0)" "sound_volume=0 is 200"
 expect 0 "$(curl -s -H "X-ForgeFIRM-Token: $TOKEN" "$URL/settings" | python3 -c 'import json, sys; print(json.load(sys.stdin)["sound_volume"])')" \
