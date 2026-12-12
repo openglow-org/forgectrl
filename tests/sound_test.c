@@ -7,8 +7,11 @@
  * The decision (sound_decide) driven tick by tick on a clock of the
  * test's own, and the device layer against a regular file standing in for
  * the sound device (GF_SOUND_DEV) under a sysfs tree of the test's own.
+ * The player's writes to that file go through a stand-in for the kernel
+ * device's answers (the linker's --wrap=write): a queue that takes what it
+ * has room for and answers EAGAIN when full, and EBUSY while a run plays.
  * The engine, the supervisor and the indication the thread reads are
- * stubs. The rules:
+ * stubs the test sets. The rules:
  *
  *   A. siren: at once for a fail-tier cause, every 5 s start to start,
  *      through the acknowledgment's wait, and gone with it
@@ -23,18 +26,28 @@
  *   H. volume 0: nothing but the siren, and the siren at full level
  *   I. the button: a press under the siren or the alarm stops it and
  *      silences the episode; an acknowledgment ends the episode; a rise to
- *      the fail tier sounds again; a press with no fault sound is nothing
+ *      the fail tier sounds again, and so does a fail-tier cause that rises
+ *      inside a silenced episode; a press with no fault sound is nothing;
+ *      a press is the button read down after up, and no other switch
  *   J. the sounds: the reference lengths, unsigned 8-bit around 128,
  *      starting and ending on 128
  *   K. the device: a play written whole, at its level, ending on 128; a
- *      missing device looked for again no sooner than 10 s on
+ *      missing device looked for again no sooner than 10 s on; a play
+ *      longer than the queue written across ticks; busy at a play's start
+ *      asked again, busy in the middle the play's end; a press under a play
+ *      writes sound/stop
+ *   L. the thread: the rate from sysfs and the volume from the setting; the
+ *      button read while a fault sounds, a held one no press, a press of
+ *      0.25 s taken; the engine's count of fail-tier causes read
  */
 #define _GNU_SOURCE
 #include "../src/sound.h"
 #include "../src/cool.h"
 #include "../src/indication.h"
 
+#include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -47,10 +60,48 @@ static int failures;
     else { printf("  FAIL: %s\n", msg); failures++; } \
 } while (0)
 
-/* What the thread would read; the decision tests pass their own. */
-void cool_attention_state(cool_attention_t *a) { memset(a, 0, sizeof(*a)); }
+/* What the thread reads; the decision tests pass their own. */
+static pthread_mutex_t t_mu = PTHREAD_MUTEX_INITIALIZER;
+static cool_attention_t t_attn;
+static int t_lamp = IND_OFF, t_why = IND_WHY_NONE;
+static unsigned long t_switch_word;
+#define T_SET(stmt) do { pthread_mutex_lock(&t_mu); stmt; pthread_mutex_unlock(&t_mu); } while (0)
+void cool_attention_state(cool_attention_t *a) { T_SET(*a = t_attn); }
 int super_motion_fault(void) { return 0; }
-void indication_now(int *lamp, int *why) { *lamp = IND_OFF; *why = IND_WHY_NONE; }
+void indication_now(int *lamp, int *why) { T_SET((*lamp = t_lamp, *why = t_why)); }
+static unsigned long t_switches(void)
+{
+    unsigned long w;
+    T_SET(w = t_switch_word);
+    return w;
+}
+/* The button's bit of the switch word (status.c). */
+#define T_BUTTON (1ul << 2)
+
+/* The sound device's answers, for the writes that reach the file standing
+ * in for it while dev_fake is set: dev_room samples taken before the queue
+ * is full (EAGAIN), EBUSY while dev_busy. */
+static int dev_fake, dev_busy;
+static size_t dev_room;
+static ino_t dev_ino;
+ssize_t __real_write(int fd, const void *buf, size_t n);
+ssize_t __wrap_write(int fd, const void *buf, size_t n)
+{
+    struct stat st;
+    if (!dev_fake || fstat(fd, &st) != 0 || st.st_ino != dev_ino)
+        return __real_write(fd, buf, n);
+    if (dev_busy) {
+        errno = EBUSY;
+        return -1;
+    }
+    if (!dev_room) {
+        errno = EAGAIN;
+        return -1;
+    }
+    size_t take = n < dev_room ? n : dev_room;
+    dev_room -= take;
+    return __real_write(fd, buf, take);
+}
 
 static sound_sched_t S;
 static sound_in_t I;
@@ -258,6 +309,33 @@ static void decisions(void)
     CHECK(!O.stop && !S.silenced, "a press with no fault sound: nothing stops, nothing is silenced");
     I.standing = I.live_fail = I.sticky_fail = 1;
     CHECK(at(3.0) == SND_SIREN, "and the fault after it sounds");
+    reset();
+    I.standing = I.live_fail = I.sticky_fail = 1;
+    I.fail_rises = 1;
+    at(0.0);
+    I.pressed = 1;
+    sound_decide(&S, &I, 1.0, &O);
+    I.pressed = 0;
+    I.live_fail = 0;                    /* that cause gone, the latch waits for the acknowledgment */
+    CHECK(plays(1.1, 20.0, SND_SIREN) == 0, "a silenced fail-tier fault, its cause gone: silent");
+    I.live_fail = 1;
+    I.fail_rises = 2;                   /* another fail-tier cause, under the same latch */
+    CHECK(at(20.0) == SND_SIREN, "a fail-tier cause that rises under the silenced latch sounds the siren");
+    I.pressed = 1;
+    sound_decide(&S, &I, 21.0, &O);
+    I.pressed = 0;
+    CHECK(O.stop && plays(21.1, 40.0, SND_SIREN) == 0, "a press silences that one, while no other rises");
+
+    sound_button_t b;
+    sound_button_forget(&b);
+    CHECK(!sound_button_press(&b, T_BUTTON) && !sound_button_press(&b, T_BUTTON),
+          "a button down at the first read, and held: no press");
+    CHECK(!sound_button_press(&b, 0) && sound_button_press(&b, T_BUTTON) && !sound_button_press(&b, T_BUTTON),
+          "up, then down: one press");
+    sound_button_press(&b, 0);
+    CHECK(!sound_button_press(&b, ~T_BUTTON), "every other switch closing is no press");
+    sound_button_forget(&b);
+    CHECK(!sound_button_press(&b, T_BUTTON), "forgotten, a button found down is no press");
 }
 
 static void sounds(void)
@@ -317,10 +395,11 @@ static size_t file_bytes(const char *path, uint8_t *buf, size_t cap)
 static void device(void)
 {
     printf("K. the device\n");
-    char dev[160], sys[160], stop[200];
+    char dev[160], sys[160], stop[200], stopf[220];
     snprintf(dev, sizeof(dev), "%s/sound", root);
     snprintf(sys, sizeof(sys), "%s/sys/", root);
     snprintf(stop, sizeof(stop), "%s/sys/sound", root);
+    snprintf(stopf, sizeof(stopf), "%s/stop", stop);
     mkdir(sys, 0755);
     mkdir(stop, 0755);
     setenv("GF_SOUND_DEV", dev, 1);
@@ -360,10 +439,137 @@ static void device(void)
     CHECK(file_bytes(dev, got, sizeof(got)) == 0, "a device that was missing is not looked for inside 10 s");
     sound_player_step(&p, &I, 16.0);
     CHECK(file_bytes(dev, got, sizeof(got)) == w, "and is written once 10 s have passed");
-
     sound_player_free(&p);
+
+    /* The device as the kernel's answers: a queue of 16384 samples, shorter
+     * than the siren. */
+    struct stat st;
+    sound_player_t q;
+    sound_player_init(&q, 16113);
+    close(open(dev, O_CREAT | O_WRONLY | O_TRUNC, 0644));
+    stat(dev, &st);
+    dev_ino = st.st_ino;
+    dev_fake = 1;
+    dev_room = 16384;
+    sound_player_step(&q, &I, 0.0);
+    CHECK(w > 16384 && q.fd >= 0 && q.off == 16384 && file_bytes(dev, got, sizeof(got)) == 16384,
+          "a siren longer than the queue: the queue's fill written, the play goes on");
+    sound_player_step(&q, &I, 0.1);
+    CHECK(q.fd >= 0 && q.off == 16384, "a full queue: nothing more written, the play waits");
+    dev_room = sizeof(got);
+    sound_player_step(&q, &I, 0.2);
+    n = file_bytes(dev, got, sizeof(got));
+    CHECK(n == w && !memcmp(got, want, n) && q.fd < 0, "room again: the rest written, the siren whole, the device closed");
+
+    close(open(dev, O_CREAT | O_WRONLY | O_TRUNC, 0644));
+    dev_busy = 1;
+    sound_player_step(&q, &I, 5.0);     /* the siren's next play, under a run */
+    CHECK(q.fd < 0 && file_bytes(dev, got, sizeof(got)) == 0, "busy at a play's start: nothing written");
+    dev_busy = 0;
+    sound_player_step(&q, &I, 5.1);
+    CHECK(file_bytes(dev, got, sizeof(got)) == w, "asked again at the next tick, and written once the device takes it");
+
+    close(open(dev, O_CREAT | O_WRONLY | O_TRUNC, 0644));
+    dev_room = 8000;
+    sound_player_step(&q, &I, 10.0);
+    dev_busy = 1;                       /* a run start silenced it */
+    sound_player_step(&q, &I, 10.1);
+    CHECK(q.fd < 0, "busy in the middle of a play: the play ends");
+    dev_busy = 0;
+    dev_room = sizeof(got);
+    sound_player_step(&q, &I, 10.2);
+    CHECK(file_bytes(dev, got, sizeof(got)) == 8000, "and its rest is dropped");
+
+    close(open(dev, O_CREAT | O_WRONLY | O_TRUNC, 0644));
+    close(open(stopf, O_CREAT | O_WRONLY | O_TRUNC, 0644));
+    dev_room = 8000;
+    sound_player_step(&q, &I, 15.0);
+    I.pressed = 1;
+    sound_player_step(&q, &I, 15.1);
+    I.pressed = 0;
+    CHECK(file_bytes(stopf, got, sizeof(got)) == 1 && got[0] == '1' && q.fd < 0,
+          "a press under a playing siren: sound/stop written, the play ended");
+    dev_fake = 0;
+    sound_player_free(&q);
+
+    unlink(stopf);
     unlink(dev);
     rmdir(stop);
+    rmdir(sys);
+}
+
+/* Wait up to ms for path to hold n bytes. */
+static int holds(const char *path, size_t n, int ms)
+{
+    struct stat st;
+    for (int t = 0; t < ms; t += 10) {
+        if (stat(path, &st) == 0 && (size_t)st.st_size == n)
+            return 1;
+        usleep(10000);
+    }
+    return 0;
+}
+
+static void thread(void)
+{
+    printf("L. the thread\n");
+    char dev[160], sys[160], dir[200], stopf[220], ratef[220], conf[200];
+    snprintf(dev, sizeof(dev), "%s/sound", root);
+    snprintf(sys, sizeof(sys), "%s/sys/", root);
+    snprintf(dir, sizeof(dir), "%s/sys/sound", root);
+    snprintf(stopf, sizeof(stopf), "%s/stop", dir);
+    snprintf(ratef, sizeof(ratef), "%s/rate", dir);
+    snprintf(conf, sizeof(conf), "%s/forgefirm.conf", root);
+    mkdir(sys, 0755);
+    mkdir(dir, 0755);
+    FILE *f = fopen(ratef, "w");
+    fputs("16113\n", f);
+    fclose(f);
+    f = fopen(conf, "w");
+    fputs("sound_volume=30\n", f);
+    fclose(f);
+    close(open(dev, O_CREAT | O_WRONLY | O_TRUNC, 0644));
+    close(open(stopf, O_CREAT | O_WRONLY | O_TRUNC, 0644));
+    setenv("FORGECTRL_CONF", conf, 1);
+
+    sound_player_t ref;
+    sound_player_init(&ref, 16113);
+    static uint8_t got[65536], want[65536];
+    size_t w = sound_pcm(ref.snd[SND_DOUBLE], ref.snd_n[SND_DOUBLE], 30, want);
+    size_t siren = ref.snd_n[SND_SIREN] + 1;
+    sound_player_free(&ref);
+
+    T_SET((t_lamp = IND_ACT, t_why = IND_WHY_SENDER));
+    sound_switches = t_switches;
+    sound_start();
+    CHECK(holds(dev, w, 3000) && file_bytes(dev, got, sizeof(got)) == w && !memcmp(got, want, w),
+          "the double at the device's rate and the setting's volume, 30");
+
+    /* A fail-tier fault with the button already held down. */
+    T_SET((t_lamp = IND_OFF, t_why = IND_WHY_NONE, t_switch_word = T_BUTTON));
+    T_SET((t_attn.standing = t_attn.live = t_attn.live_fail = t_attn.sticky_fail = 1, t_attn.fail_rises = 1));
+    CHECK(holds(dev, siren, 3000), "the siren for the fault");
+    usleep(250000);
+    CHECK(file_bytes(stopf, got, sizeof(got)) == 0, "a button held since before the fault is no press");
+    T_SET(t_switch_word = 0);
+    usleep(150000);
+    T_SET(t_switch_word = T_BUTTON);
+    usleep(250000);
+    T_SET(t_switch_word = 0);
+    CHECK(holds(stopf, 1, 2000), "a press of 0.25 s under the siren is taken: sound/stop written");
+    usleep(150000);                     /* the silence is in force */
+    close(open(dev, O_CREAT | O_WRONLY | O_TRUNC, 0644));
+    T_SET(t_attn.fail_rises = 2);
+    CHECK(holds(dev, siren, 3000), "another fail-tier cause, counted by the engine, sounds the siren again");
+    sound_stop();
+    memset(&t_attn, 0, sizeof(t_attn));
+    t_switch_word = 0;
+
+    unlink(conf);
+    unlink(ratef);
+    unlink(stopf);
+    unlink(dev);
+    rmdir(dir);
     rmdir(sys);
 }
 
@@ -377,6 +583,7 @@ int main(void)
     decisions();
     sounds();
     device();
+    thread();
     rmdir(root);
     printf(failures ? "sound_test: %d FAILED\n" : "sound_test: all ok\n", failures);
     return failures ? 1 : 0;

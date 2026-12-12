@@ -353,6 +353,9 @@ target_link_libraries(indication_test pthread m)
 add_executable(sound_test tests/sound_test.c src/sound.c src/settings.c src/fflog.c)
 target_compile_options(sound_test PRIVATE -Wall -Wextra)
 target_link_libraries(sound_test pthread m)
+# The player's writes to the stand-in device go through the test's model of
+# the kernel device's answers.
+target_link_options(sound_test PRIVATE -Wl,--wrap=write)
 # The button's ten-second hold on the clock, and its wait thread joined by
 # one caller alone (a fake clock, a fake switch device).
 add_executable(button_test tests/button_test.c)

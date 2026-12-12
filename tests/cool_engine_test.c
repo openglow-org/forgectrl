@@ -2347,6 +2347,29 @@ static void attention(loop_t *L)
     cool_attention_state(&as);
     CHECK(!as.standing && !as.sticky_fail, "and the reader sees nothing standing");
 
+    /* The count of fail-tier causes a reader tells one fault from the next
+       by: one for each that rises, and for each that takes over from
+       another while live; none for a cause that stands on, nor for a cause
+       outside the fail tier. */
+    unsigned rises = as.fail_rises;
+    attention_tick("CRASH");
+    attention_tick("CRASH");
+    cool_attention_state(&as);
+    CHECK(as.fail_rises == rises + 1, "a fail-tier cause that rises is counted once while it stands");
+    attention_tick("FIRE");
+    cool_attention_state(&as);
+    CHECK(as.fail_rises == rises + 2, "another that takes over from it is counted");
+    attention_tick("OK");
+    attention_tick("SENSOR");
+    cool_attention_state(&as);
+    CHECK(as.fail_rises == rises + 2, "a cause outside the fail tier is not");
+    attention_tick("FIRE");
+    cool_attention_state(&as);
+    CHECK(as.fail_rises == rises + 3, "the same cause, gone and back, is counted again");
+    attention_tick("OK");
+    CHECK(cool_attention_ack() == 0, "and the acknowledgment takes the latch they left");
+    run_idle_tick(L);
+
     /* A fail-tier cause that comes and goes under an older fault still
        waiting for its acknowledgment: the latch keeps the older fault's
        name, and the reader beside the engine sees the fail tier until the

@@ -28,7 +28,9 @@
  * A press of the machine's button while rule 1 or 2 sounds stops the sound
  * and silences both for the rest of that fault episode (until the latch is
  * acknowledged or unlatches); a fault that rises to the fail tier inside a
- * silenced episode that was not fail tier sounds the siren again. The
+ * silenced episode that was not fail tier sounds the siren again, and so
+ * does a fail-tier cause that rises inside any silenced episode (the
+ * engine counts them): a silence is for the fault the operator heard. The
  * press is read from the switch word, as the event stream reads it, and
  * nothing else of it changes.
  *
@@ -81,16 +83,20 @@ void sound_decide(sound_sched_t *s, const sound_in_t *in, double now, sound_out_
     int alarm_cond = in->live_other && !siren_cond;
 
     /* The episode: it ends when the latch goes, acknowledged or by itself.
-     * A silenced one that was not fail tier and rises to it is news. */
+     * A silenced one that was not fail tier and rises to it is news, and so
+     * is a fail-tier cause that rises inside a silenced one. */
     if (!in->standing && !siren_cond && !alarm_cond)
         s->silenced = 0;
     if (s->silenced && !s->silenced_fail && siren_cond)
+        s->silenced = 0;
+    if (s->silenced && siren_cond && in->fail_rises != s->silenced_rises)
         s->silenced = 0;
     int siren_act = siren_cond && !s->silenced;
     int alarm_act = alarm_cond && !s->silenced;
     if (in->pressed && (siren_act || alarm_act)) {
         s->silenced = 1;
         s->silenced_fail = siren_cond;
+        s->silenced_rises = in->fail_rises;
         out->stop = 1;
         if (s->pending == SND_SIREN || s->pending == SND_ALARM)
             s->pending = SND_NONE;
@@ -482,16 +488,26 @@ static int read_volume(void)
     return end != v && *end == '\0' && n >= 0 && n <= 100 ? (int)n : SOUND_VOLUME_DEFAULT;
 }
 
-static int button_down(void)
+void sound_button_forget(sound_button_t *b)
 {
-    return sound_switches && (sound_switches() & SW_BUTTON) ? 1 : 0;
+    b->known = 0;
+}
+
+int sound_button_press(sound_button_t *b, unsigned long switches)
+{
+    int down = switches & SW_BUTTON ? 1 : 0;
+    int press = b->known && down && !b->down;
+    b->down = down;
+    b->known = 1;
+    return press;
 }
 
 static void *sound_thread(void *arg)
 {
     (void)arg;
     sound_player_t p;
-    int ready = 0, btn_known = 0, btn = 0, pressed = 0, volume = SOUND_VOLUME_DEFAULT;
+    int ready = 0, pressed = 0, volume = SOUND_VOLUME_DEFAULT;
+    sound_button_t btn = { 0 };
     double look = 0.0, volume_at = -1.0;
     for (;;) {
         double now = mono_s();
@@ -522,6 +538,7 @@ static void *sound_thread(void *arg)
         cool_attention_state(&a);
         sound_in_t in = {
             .standing = a.standing, .live_fail = a.live_fail, .sticky_fail = a.sticky_fail,
+            .fail_rises = a.fail_rises,
             .live_other = a.live && !a.live_fail, .motion_fault = super_motion_fault(),
             .volume = volume, .pressed = pressed,
         };
@@ -532,18 +549,14 @@ static void *sound_thread(void *arg)
          * a press (down after up) taken at once. */
         int fault = (a.live || a.sticky_fail) && !p.sched.silenced;
         if (!fault) {
-            btn_known = 0;
+            sound_button_forget(&btn);
             if (nap(SOUND_TICK_MS))
                 break;
             continue;
         }
         int stop = 0;
         for (int t = 0; t < SOUND_TICK_MS && !pressed; t += SOUND_BUTTON_MS) {
-            int b = button_down();
-            if (btn_known && b && !btn)
-                pressed = 1;
-            btn = b;
-            btn_known = 1;
+            pressed = sound_button_press(&btn, sound_switches ? sound_switches() : 0);
             if (!pressed && (stop = nap(SOUND_BUTTON_MS)))
                 break;
         }

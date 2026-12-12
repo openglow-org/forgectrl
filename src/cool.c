@@ -2343,6 +2343,8 @@ static int attn_live = 0;
 static int attn_live_fail = 0;          /* the live cause's verdict is the fail tier */
 static int attn_sticky = 0;             /* it takes the acknowledgment to end it */
 static int attn_fail_seen = 0;          /* a fail-tier cause was live under the latch as it stands */
+static unsigned attn_fail_rises = 0;    /* fail-tier causes that rose, or took over from another */
+static char attn_live_fail_name[COOL_VERDICT_MAX];  /* the live fail-tier cause's verdict */
 static int attn_was_armed = 0;
 static int attn_was_session = 0;        /* the engine was in a run session or its tail */
 static int attn_unwatched = 0;          /* a watch stood down with its pause tier standing */
@@ -2529,7 +2531,12 @@ static void attention_tick(const char *verdict)
     if (attn_live && !live)
         attn_cleared_at = wall_now;
     attn_live = live;
-    attn_live_fail = live && attn_fail_tier(verdict);
+    int live_fail = live && attn_fail_tier(verdict);
+    if (live_fail && (!attn_live_fail || strcmp(attn_live_fail_name, verdict))) {
+        attn_fail_rises++;
+        snprintf(attn_live_fail_name, sizeof(attn_live_fail_name), "%s", verdict);
+    }
+    attn_live_fail = live_fail;
     /* The latch keeps the name of the fault it was set for. A fail-tier
      * cause that comes and goes under it is remembered beside it, to the
      * acknowledgment, for the reader beside the engine. */
@@ -2563,6 +2570,7 @@ void cool_attention_state(cool_attention_t *a)
     a->live = attn_live;
     a->live_fail = attn_live_fail;
     a->sticky_fail = attn_latched && attn_sticky && (attn_fail_tier(attn_verdict) || attn_fail_seen);
+    a->fail_rises = attn_fail_rises;
     pthread_mutex_unlock(&mu);
 }
 

@@ -156,6 +156,9 @@ int cool_attention_ack(void);
  * acknowledgment). Read under the engine's lock, as cool_armed is. */
 typedef struct {
     int standing, live, live_fail, sticky_fail;
+    /* Counts each fail-tier cause that rises, and each that takes over from
+     * another while live: a reader tells one such fault from the next. */
+    unsigned fail_rises;
 } cool_attention_t;
 void cool_attention_state(cool_attention_t *a);
 

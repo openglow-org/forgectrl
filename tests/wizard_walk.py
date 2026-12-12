@@ -92,7 +92,9 @@ is ready, says when the button was not pressed, and its reservation ends
 with the dialog. The cooling engine's banners, in the mock's
 demos: a live failure offers no Acknowledge, one that waits does, a 409
 says the failure still stands and a taken one clears the banner; two
-notices go with one Dismiss. Set home here asks whether the head is
+notices go with one Dismiss. The controller's light in words: a wait on
+the cooling, a wait on the pulse feed that does not name the cooling, and
+a lid hold that names the press and, under a fault that stands, no light. Set home here asks whether the head is
 against the gantry stops, sends nothing on a no, and sends one home for
 a double click, its button off until the answer. The Coolant loop form saves the flow
 watch's four settings, and the Cooling card then shows the watch's hold
@@ -1113,6 +1115,26 @@ if (PLAN.diag) STEPS = STEPS.concat([
       .then(function () {
         ack.click();
         return until('the banner gone, the Acknowledge taken', function () { return !shown('#attn-banner'); }, 5000); }); }],
+  /* What the running controller's light says, in words: a job that waits
+   * on the cooling, and a print that waits on its pulse feed, which is not
+   * the cooling's. */
+  ['the indication banner: a wait on the cooling says so, a wait on the feed does not name the cooling, a lid hold names the press and its light, no light under a fault that stands, and a dark light shows none', function () {
+    var b = function () { return q('#ind-banner'); }, cooling;
+    return walkMock('lamp=wait:cooling')
+      .then(function () { w().loadMach(); return until('the cooling wait', function () { return shown('#ind-banner') && /cooling/.test(b().textContent); }, 5000); })
+      .then(function () { cooling = b().textContent; return walkMock('lamp=wait:feed'); })
+      .then(function () { w().loadMach(); return until('the feed wait', function () { return shown('#ind-banner') && b().textContent !== cooling; }, 5000); })
+      .then(function () {
+        if (/cooling/.test(b().textContent)) throw new Error('the feed wait says ' + JSON.stringify(b().textContent));
+        return walkMock('lamp=act:lid'); })
+      .then(function () { w().loadMach(); return until('the lid hold', function () { return shown('#ind-banner') && /press the button/.test(b().textContent) && /blinks amber/.test(b().textContent); }, 5000); })
+      .then(function () { return walkMock('cool=live'); })
+      .then(function () { w().loadCool(); return until('the fault standing', function () { return shown('#attn-banner'); }, 5000); })
+      .then(function () { w().loadMach(); return until('no light named under the fault', function () { return shown('#ind-banner') && /lid/.test(b().textContent) && !/amber/.test(b().textContent); }, 5000); })
+      .then(function () { return walkMock('cool='); })
+      .then(function () { w().loadCool(); return until('the fault gone', function () { return !shown('#attn-banner'); }, 5000); })
+      .then(function () { return walkMock('lamp=off'); })
+      .then(function () { w().loadMach(); return until('the banner gone', function () { return !shown('#ind-banner'); }, 5000); }); }],
   /* The machine stops answering /status: past 8 s the page says since when
    * and grays its cards; an answer takes both away. */
   ['no answer from the machine: the stale banner and the gray cards, gone with the next answer', function () {
@@ -1738,6 +1760,9 @@ class Walk(devserver.Handler):
                     if "cool" in q:
                         Walk.mock.cool_demo = q["cool"]
                         Walk.mock.notices_seen = 0
+                    if "lamp" in q:
+                        lamp, _, why = q["lamp"].partition(":")
+                        Walk.mock.indication = {"lamp": lamp, "why": why}
                     if q.get("job_end") == "1" and Walk.mock.update["running"]:
                         Walk.mock._job_end()
                     if q.get("unsigned") == "1":

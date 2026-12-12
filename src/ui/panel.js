@@ -1466,22 +1466,27 @@ var IND_TEXT = {
     'The job is held because the cooling service stopped answering. It can be resumed once the service ' +
     'answers again. The button blinks amber.',
   'act:lid':
-    'The job is held with the lid open. Close the lid, then resume from the sender. The button blinks amber.',
+    'The job is held with the lid open. Close the lid, then resume from the sender or press the button. ' +
+    'The button blinks amber.',
   wait:
     'The job is waiting for the machine’s cooling. It goes on by itself, or asks for a press, when it can. ' +
     'The button is solid amber.',
+  'wait:feed':
+    'The print is paused while its motion data catches up. It goes on by itself. The button is solid amber.',
   alarm: 'The controller is in an alarm. Clear it from the sender. The button is solid red.'
 };
 function renderIndication() {
   var b = $('ind-banner'),
     ind = M.indication || {},
     a = CL && CL.attention,
-    key = ind.lamp === 'act' ? 'act:' + ind.why : ind.lamp,
+    key = ind.lamp === 'act' || (ind.lamp === 'wait' && ind.why === 'feed') ? ind.lamp + ':' + ind.why : ind.lamp,
     t = IND_TEXT[key] || '';
   if (!b) return;
   /* Under a fault that stands, the fault's own banner says what a job the
-   * cooling engine holds is waiting for. */
-  if (a && a.standing && (key === 'wait' || key === 'act:service')) t = '';
+   * cooling engine holds is waiting for, and the button shows the fault's
+   * red flash: no banner here names another light. */
+  if (a && a.standing)
+    t = key === 'wait' || key === 'act:service' ? '' : t.replace(/ The button [^.]*\.$/, '');
   setBanner(b, t ? '⚠ ' + esc(t) : '');
 }
 /* The faults that cleared on their own, and the warnings that block nothing

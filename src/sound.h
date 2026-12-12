@@ -36,6 +36,7 @@ typedef enum {
 typedef struct {
     int standing;       /* the attention latch stands (cool_attention_t) */
     int live_fail;      /* its cause is live and fail tier */
+    unsigned fail_rises;    /* the engine's count of fail-tier causes that rose */
     int sticky_fail;    /* it stands for a fail-tier verdict, unacknowledged */
     int live_other;     /* its cause is live and not fail tier */
     int motion_fault;   /* super_motion_fault() */
@@ -53,6 +54,7 @@ typedef struct {
     int dbl_left;
     double dbl_next;
     int silenced, silenced_fail;    /* a press silenced the fault sound of this episode */
+    unsigned silenced_rises;        /* the engine's fail_rises at that press */
     sound_id_t pending;             /* the play asked for, until it starts */
     double pending_until;
 } sound_sched_t;
@@ -77,6 +79,16 @@ int sound_synth(sound_id_t id, int rate, float **out, size_t *n);
 /* Unsigned 8-bit around 128 at level 0 to 100, one sample more than given:
  * the last is 128. Returns the samples written (n + 1). */
 size_t sound_pcm(const float *v, size_t n, int level, uint8_t *out);
+
+/* The button's reads into presses: a press is the button read down after
+ * it was read up. The first read after sound_button_forget only learns the
+ * level, so a button already down then is no press. */
+typedef struct {
+    int known, down;
+} sound_button_t;
+void sound_button_forget(sound_button_t *b);
+/* One read of the switch word: 1 when it is a press. */
+int sound_button_press(sound_button_t *b, unsigned long switches);
 
 /* The player: the decision and the device. */
 typedef struct {
