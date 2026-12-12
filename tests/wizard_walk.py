@@ -94,7 +94,9 @@ demos: a live failure offers no Acknowledge, one that waits does, a 409
 says the failure still stands and a taken one clears the banner; two
 notices go with one Dismiss. The controller's light in words: a wait on
 the cooling, a wait on the pulse feed that does not name the cooling, and
-a lid hold that names the press and, under a fault that stands, no light. Set home here asks whether the head is
+a lid hold that names the press and, under a fault that stands, no light. Over energized motors the manual home
+button reads Home and sends one home for a double click, unasked; over
+released motors it reads Set home here, asks whether the head is
 against the gantry stops, sends nothing on a no, and sends one home for
 a double click, its button off until the answer. The Coolant loop form saves the flow
 watch's four settings, and the Cooling card then shows the watch's hold
@@ -1204,14 +1206,28 @@ if (PLAN.diag) STEPS = STEPS.concat([
           throw new Error('the Retry went by ' + JSON.stringify(s.retried) + ', the controller ' + JSON.stringify(s.controller));
         w().loadMode();
         return until('the Retry gone', function () { return !shown('#ctl-retry'); }, 5000); }); }],
-  /* Set home here declares the head at the gantry stops: a declined
-   * question sends nothing, and a double click sends one home, the button
+  /* Over energized motors the home starts with their release, and the
+   * button, Home, asks nothing. Over released motors it reads Set home
+   * here and declares the head at the gantry stops: a declined question
+   * sends nothing. A double click sends one home either way, the button
    * off from the click until the answer (the walk holds the answer 1 s). */
-  ['Set home here asks whether the head is against the gantry stops, and a double click sends one home', function () {
+  ['Home sends one home unasked, and Set home here asks whether the head is against the gantry stops; a double click sends one home', function () {
     var W = w(), asked = 0;
     W.confirm = function () { asked++; return false; };
     return fetch('/__walk/home?hold=1', { method: 'POST' })
       .then(function () { w().loadMach(); return until('the home button on', function () { return !el('#mhome').disabled; }, 5000); })
+      .then(function () {
+        if (el('#mhome').textContent !== 'Home')
+          throw new Error('over energized motors the home button reads ' + JSON.stringify(el('#mhome').textContent));
+        click('#mhome');
+        click('#mhome');
+        return sleep(300); })
+      .then(function () { return api('/__walk/home'); })
+      .then(function (s) {
+        if (asked !== 0 || s.homes !== 1)
+          throw new Error('over energized motors: asked ' + asked + ' times, ' + s.homes + ' homes sent: not never and one');
+        return until('the home button on again after the answer', function () { return !el('#mhome').disabled; }, 5000); })
+      .then(function () { click('#mrel'); return until('the button reading Set home here over released motors', function () { return el('#mhome').textContent === 'Set home here'; }, 5000); })
       .then(function () {
         click('#mhome');
         W.confirm = function () { asked++; return true; };
@@ -1220,11 +1236,12 @@ if (PLAN.diag) STEPS = STEPS.concat([
         return sleep(300); })
       .then(function () { return api('/__walk/home'); })
       .then(function (s) {
-        if (asked !== 2 || s.homes !== 1)
-          throw new Error('asked ' + asked + ' times, ' + s.homes + ' homes sent: not twice and one');
+        if (asked !== 2 || s.homes !== 2)
+          throw new Error('over released motors: asked ' + asked + ' times, ' + s.homes + ' homes in all: not twice and two');
         return until('the home button on again after the answer', function () { return !el('#mhome').disabled; }, 5000); })
       .then(function () { return fetch('/__walk/home?hold=0', { method: 'POST' }).then(function (r) { return r.json(); }); })
-      .then(function (s) { if (s.homes !== 1) throw new Error(s.homes + ' homes in all, not one'); }); }],
+      .then(function (s) { if (s.homes !== 2) throw new Error(s.homes + ' homes in all, not two'); })
+      .then(function () { click('#mrel'); return until('the motors energized again', function () { return el('#mrel').textContent === 'Release motors'; }, 5000); }); }],
   /* Three notices, seq 1 to 3, the middle one a warning that blocks
    * nothing: each is listed, the warning in its own words with no clearing,
    * and one Dismiss takes all three, so it sends the newest. */

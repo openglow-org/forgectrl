@@ -216,8 +216,17 @@
               ><input class="form-control form-control-sm" id="manual_home_y" inputmode="decimal" placeholder="0 (the stops)" />
             </div>
           </div>
+          <div class="grid2">
+            <div class="frow">
+              <label for="manual_home_release">Home releases the motors</label
+              ><select class="form-select form-select-sm" id="manual_home_release">
+                <option value="1">Yes</option>
+                <option value="0">No</option>
+              </select>
+            </div>
+          </div>
           <div class="btns">
-            <button class="btn btn-sm btn-outline-secondary" id="mhome" onclick="manualHome()">Set home here</button
+            <button class="btn btn-sm btn-outline-secondary" id="mhome" onclick="manualHome()">Home</button
             ><span class="msg" id="msg-mhome"></span>
           </div>
           </div>

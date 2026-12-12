@@ -117,17 +117,18 @@ int main(void)
         { IND_ALARM, LED_SOLID_RED, "alarm: solid red" },
     };
     for (size_t i = 0; i < sizeof(words) / sizeof(*words); i++) {
-        CHECK(led_pick(0, words[i].lamp, LED_BREATHE_TEAL, 1) == words[i].light, words[i].msg);
-        if (led_pick(1, words[i].lamp, LED_BREATHE_TEAL, 1) != LED_FLASH_RED ||
-            led_pick(2, words[i].lamp, LED_BREATHE_TEAL, 1) != LED_FLASH_RED_FAST)
+        CHECK(led_pick(0, words[i].lamp, LED_BREATHE_TEAL, 1, 1) == words[i].light, words[i].msg);
+        if (led_pick(1, words[i].lamp, LED_BREATHE_TEAL, 1, 1) != LED_FLASH_RED ||
+            led_pick(2, words[i].lamp, LED_BREATHE_TEAL, 1, 1) != LED_FLASH_RED_FAST)
             CHECK(0, "the fault's flash stands over the controller's word");
     }
-    CHECK(led_pick(1, IND_OFF, LED_OFF, 1) == LED_FLASH_RED && led_pick(2, IND_OFF, LED_OFF, 0) == LED_FLASH_RED_FAST,
+    CHECK(led_pick(1, IND_OFF, LED_OFF, 1, 1) == LED_FLASH_RED && led_pick(2, IND_OFF, LED_OFF, 0, 0) == LED_FLASH_RED_FAST,
           "the fault's flash, slow and fast, over the smoke clear and a dark button");
-    CHECK(led_pick(0, IND_OFF, LED_BREATHE_TEAL, 1) == LED_BREATHE_TEAL,
-          "forgectrl's own light under a controller that says off, over the smoke clear");
-    CHECK(led_pick(0, IND_OFF, LED_OFF, 1) == LED_SOLID_SKYBLUE, "the smoke clear alone: sky blue");
-    CHECK(led_pick(0, IND_OFF, LED_OFF, 0) == LED_OFF, "nothing: dark");
+    CHECK(led_pick(0, IND_OFF, LED_BREATHE_TEAL, 1, 1) == LED_BREATHE_TEAL,
+          "forgectrl's own light under a controller that says off, over released motors and the smoke clear");
+    CHECK(led_pick(0, IND_OFF, LED_OFF, 1, 1) == LED_BLINK_MAGENTA, "released motors over the smoke clear: blinking magenta");
+    CHECK(led_pick(0, IND_OFF, LED_OFF, 0, 1) == LED_SOLID_SKYBLUE, "the smoke clear alone: sky blue");
+    CHECK(led_pick(0, IND_OFF, LED_OFF, 0, 0) == LED_OFF, "nothing: dark");
 
     printf("C. the job's lights as written\n");
     led_controller(IND_RUN);
@@ -142,6 +143,14 @@ int main(void)
     CHECK(LED_BLINK_GREEN_MS % LED_PULSE_STEP_MS == 0 && 2 * LED_BLINK_GREEN_MS >= 480 && 2 * LED_BLINK_GREEN_MS <= 520,
           "one blink is a whole number of the kernel's steps, on and off, and 2 Hz within one step");
     led_controller(IND_OFF);
+    led_motors_released(1);
+    CHECK(get(1, "target") == 255 && get(2, "target") == 0 && get(3, "target") == 255 &&
+          get(1, "pulse_on") == LED_BLINK_MAGENTA_MS && get(3, "pulse_off") == LED_BLINK_MAGENTA_MS &&
+          get(2, "pulse_on") == 0,
+          "released motors: red and blue alone, blinking");
+    CHECK(LED_BLINK_MAGENTA_MS % LED_PULSE_STEP_MS == 0 && 2 * LED_BLINK_MAGENTA_MS >= 480 && 2 * LED_BLINK_MAGENTA_MS <= 520,
+          "one blink is a whole number of the kernel's steps, on and off, and 2 Hz within one step");
+    led_motors_released(0);
     led_smoke(1);
     CHECK(reads(LED_SKYBLUE_R, LED_SKYBLUE_G, LED_SKYBLUE_B, 0, LED_FADE_FAST), "the smoke clear: sky blue at the fast fade");
     CHECK(LED_FADE_FAST == 160, "the fast fade is the trigger's fastest speed");

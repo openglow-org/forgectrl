@@ -408,7 +408,7 @@ MOCK_SVG = (
 SETTINGS_KEYS = (
     'controller_mode', 'homing_mode',
     'gfcloud_home_x', 'gfcloud_home_y',
-    'manual_home_x', 'manual_home_y',
+    'manual_home_x', 'manual_home_y', 'manual_home_release',
     'envelope_x_mm', 'envelope_y_mm',
     'gfcloud_home_timeout_s', 'gf_serial', 'gf_password', 'ui_units',
     'wifi_country',
@@ -1353,6 +1353,14 @@ class Mock:
             if self.settings.get('homing_mode') != 'manual':
                 return T(409, 'the homing method is not manual: a home is '
                               "the Grbl sender's to start")
+            # A home over energized motors releases them first, unless
+            # that is turned off; the release's end is the home.
+            if not st['motors_released'] and self.settings.get('manual_home_release') != '0':
+                st['motors_released'] = True
+                st['homed_axes'] &= ~3
+                st['homed'] = False
+                self._log('grbl: X and Y released for the home')
+                return J(200, {'ok': True})
             st['motors_released'] = False
             st['homed_axes'] |= 3
             st['homed'] = st['homed_axes'] == 7

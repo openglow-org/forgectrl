@@ -24,6 +24,7 @@ typedef enum {
     LED_BREATHE_GREEN,  /* not armed: a press arms the laser and starts or continues the job */
     LED_BLINK_GREEN,    /* armed and paused: a press starts motion */
     LED_ARMED_GREEN,    /* armed, the job running */
+    LED_BLINK_MAGENTA,  /* the X and Y motors are released */
 } led_pattern_t;
 
 /* The kernel keeps a pulse period in steps of LED_PULSE_STEP_MS. */
@@ -32,6 +33,8 @@ typedef enum {
 #define LED_FLASH_RED_FAST_MS 240
 /* Armed and paused blinks at 2 Hz, in whole steps. */
 #define LED_BLINK_GREEN_MS    240
+/* Released motors blink at 2 Hz, in whole steps. */
+#define LED_BLINK_MAGENTA_MS  240
 /* Half of one breath of the press prompt, and the fade that shapes it. */
 #define LED_BREATHE_GREEN_MS    800
 #define LED_BREATHE_GREEN_SPEED 40
@@ -48,7 +51,7 @@ typedef enum {
 #define LED_SKYBLUE_G 128
 #define LED_SKYBLUE_B 255
 
-/* The light's four inputs. Each call stores its input and writes the LED
+/* The light's five inputs. Each call stores its input and writes the LED
  * when the light it gives differs from the one showing.
  *
  * led_set: forgectrl's own light (setup, the motion check, the reset
@@ -56,17 +59,20 @@ typedef enum {
  * led_fault: the cooling engine's red flash, 0 none, 1 slow, 2 fast.
  * led_smoke: the smoke clear runs.
  * led_controller: what the running controller says (indication.h's
- * lamp). */
+ * lamp).
+ * led_motors_released: the X and Y motors are released. */
 void led_set(led_pattern_t p);
 void led_release(void);
 void led_fault(int flash);
 void led_smoke(int on);
 void led_controller(int lamp);
+void led_motors_released(int on);
 
-/* The light for the four inputs, highest first: the fault's red flash; the
+/* The light for the five inputs, highest first: the fault's red flash; the
  * controller's word when it is not off (press breathes green, resume
  * blinks green, armed is solid green, run is solid white, wait is solid
  * amber, act blinks amber, alarm is solid red); forgectrl's own light;
- * sky blue through the smoke clear; dark. */
-led_pattern_t led_pick(int flash, int lamp, led_pattern_t own, int smoke);
+ * blinking magenta while the motors are released; sky blue through the
+ * smoke clear; dark. */
+led_pattern_t led_pick(int flash, int lamp, led_pattern_t own, int released, int smoke);
 #endif

@@ -116,9 +116,10 @@ static int release_send(const char *cmd, int want_released)
 /* Every step starts with the head at its home, the back-left against the
  * gantry stops, and the program declares X0 Y0 there: the operator says
  * the head is home, or releases the motors and pushes it there by hand.
- * The motors are energized again only when the operator continues, with
- * the lid closed; a step aborted while they are free leaves them free, and
- * the next step finds them so and asks for the push again. 0 home, or
+ * The motors are energized again when the lid closes or the button is
+ * pressed (the controller's rule for a release), or when the operator
+ * continues with the lid closed; a step aborted while they are free leaves
+ * them free, and the next step finds them so and asks for the push again. 0 home, or
  * -1 (aborted, or the error set). */
 int wizlive_head_home(const char *question)
 {

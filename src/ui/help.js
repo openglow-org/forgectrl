@@ -75,7 +75,7 @@ var HELP = {
     t: 'Homing',
     d: 'usage/homing/',
     p: [
-      'How the machine finds its origin. Glowforge web-service homing uses the cameras and the service, like stock firmware. By hand, you push the head against the gantry stops, and Set home here (or $H) sets X0 Y0 there, or at the offset you set. Limit-switch homing is not available yet.'
+      'How the machine finds its origin. Glowforge web-service homing uses the cameras and the service, like stock firmware. By hand, Home (or $H) releases the motors and the button blinks magenta: push the head against the gantry stops, then close the lid or press the button. That sets X0 Y0 there, or at the offset you set. Limit-switch homing is not available yet.'
     ]
   },
   home_pos: {
@@ -90,7 +90,8 @@ var HELP = {
     t: 'Manual home position',
     d: 'usage/homing/',
     p: [
-      'How far from the gantry stops X0 Y0 is. Blank: the gantry stops are X0 Y0. With 1 and 1, Set home here moves the head 1 mm off the stops in X and Y and makes that X0 Y0. After changing these, run the Bed size check again.'
+      'How far from the gantry stops X0 Y0 is. Blank: the gantry stops are X0 Y0. With 1 and 1, a home moves the head 1 mm off the stops in X and Y and makes that X0 Y0. After changing these, run the Bed size check again.',
+      'Home releases the motors: with Yes, Home (or $H) releases the motors so you can push the head to the stops, and closing the lid or pressing the button sets home. With No, Home sets home at once, where the head stands.'
     ]
   },
   envelope: {
@@ -105,7 +106,7 @@ var HELP = {
     d: 'usage/homing/',
     p: [
       'Release motors takes the holding current off X and Y so the head and the gantry can be pushed by hand, with the machine on. The position is gone the moment they are released: X and Y lose their home, and the controller raises an alarm and refuses every move, from the Grbl sender and from this panel alike, so nothing can start the motors under your hands.',
-      'Two things bring the motors back, and both are yours: Energize motors here, or a manual home. After an energize the machine needs a home again. The lens is not released and keeps its reference.'
+      'While the motors are released the button blinks magenta. Closing the lid, pressing the button, Energize motors here, or a manual home brings them back. After an energize the machine needs a home again. The lens is not released and keeps its reference.'
     ]
   },
   jog: {

@@ -10,18 +10,24 @@
  * with its job-state report (POST /cool/state, lamp= and why=). The
  * button's light (led.c), the sound player and the panel read them here,
  * for whichever controller the supervisor runs.
+ *
+ * The light's thread also hands the button the release of the X and Y
+ * motors: the controller's marker in the run directory, which stands
+ * with a controller or none.
  */
 #define _GNU_SOURCE
 #include "indication.h"
 #include "cool.h"
 #include "jobstream.h"
 #include "led.h"
+#include "paths.h"
 #include "super.h"
 
 #include <pthread.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 static const char *const lamp_names[IND_LAMP_N] = { "off", "press", "run", "wait", "act", "alarm",
                                                      "resume", "armed" };
@@ -149,6 +155,9 @@ static void *light_thread(void *arg)
         else
             off_ms = 0;
         led_controller(shown = lamp);
+        char marker[256];
+        snprintf(marker, sizeof(marker), "%s/motors.released", ff_run_dir());
+        led_motors_released(access(marker, F_OK) == 0);
         nanosleep(&tick, NULL);
     }
     return NULL;

@@ -646,7 +646,8 @@ function renderMotion() {
         "<span class='mono'> " + uL() + '</span>'
     );
   g += txt('Homed', homedText(ax, M.home_source), ax === 7 ? 'b-ok' : 'b-dim');
-  if (M.motors_released) g += txt('X and Y motors', 'RELEASED', 'b-bad');
+  if (M.motors_released)
+    g += txt('X and Y motors', 'RELEASED: close the lid or press the button', 'b-bad');
   if (M.lens) {
     var reach =
       'Z ' + posN(M.lens.reach_min) + ' to ' + posN(M.lens.reach_max) + ' ' + uL() +
@@ -737,6 +738,7 @@ function renderPort() {
   $('motors').style.display = up ? '' : 'none';
   $('mhome').style.display = up ? '' : 'none';
   $('mrel').textContent = M.motors_released ? 'Energize motors' : 'Release motors';
+  $('mhome').textContent = homeDeclares() ? 'Set home here' : 'Home';
   var trayOut = !!(M.lens && M.lens.tray === 'out');
   $('traybox').style.display = up && M.lens ? '' : 'none';
   $('traybtn').textContent = trayOut ? 'Tray in' : 'Tray out';
@@ -839,10 +841,16 @@ function jogCancel() {
 function motorsToggle() {
   portOnce('mrel', M.motors_released ? '/motion/energize' : '/motion/release', 'msg-mrel');
 }
-/* The manual home declares the head at the gantry stops (less the manual
- * offset) wherever it stands: asked first, and sent once. */
+/* A manual home that finds the motors energized releases them, and the
+ * release's end at the machine (the lid closed, the button) sets home.
+ * With the motors released, or with that release turned off, it declares
+ * the head at the gantry stops (less the manual offset) wherever it
+ * stands: asked first. Sent once either way. */
+function homeDeclares() {
+  return !!M.motors_released || S.manual_home_release === '0';
+}
 function manualHome() {
-  if (!confirm('Is the head against the gantry stops?')) return;
+  if (homeDeclares() && !confirm('Is the head against the gantry stops?')) return;
   portOnce('mhome', '/motion/home', 'msg-mhome');
 }
 /* The crumb tray: Z from the tray, or from the floor with the tray out.
@@ -1675,6 +1683,7 @@ function fill(force) {
   setF('gfcloud_home_y', S.gfcloud_home_y);
   setF('manual_home_x', S.manual_home_x);
   setF('manual_home_y', S.manual_home_y);
+  setF('manual_home_release', S.manual_home_release || '1');
   setF('envelope_x_mm', S.envelope_x_mm);
   setF('envelope_y_mm', S.envelope_y_mm);
   applyHomingSurface();

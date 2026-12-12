@@ -11,7 +11,7 @@
  * make the LED swing between off and the target on its own.
  *
  * This file is the only writer of those attributes on the machine, and
- * nothing reads them back. The light is one function (led_pick) of four
+ * nothing reads them back. The light is one function (led_pick) of five
  * inputs, and it is written when that function's answer changes, so a
  * pattern's pulse is never restarted under it and one light fades
  * straight into the next with no dark between them.
@@ -61,6 +61,7 @@ static const struct look {
     [LED_BREATHE_GREEN]  = { { 0, 255, 0 }, LED_BREATHE_GREEN_MS, LED_BREATHE_GREEN_SPEED },
     [LED_BLINK_GREEN]    = { { 0, 255, 0 }, LED_BLINK_GREEN_MS, LED_FADE_FAST },
     [LED_ARMED_GREEN]    = { { 0, 255, 0 }, 0, LED_FADE_FAST },
+    [LED_BLINK_MAGENTA]  = { { 255, 0, 255 }, LED_BLINK_MAGENTA_MS, LED_FADE_FAST },
 };
 
 static void write_pattern(led_pattern_t p)
@@ -80,7 +81,7 @@ static void write_pattern(led_pattern_t p)
     }
 }
 
-led_pattern_t led_pick(int flash, int lamp, led_pattern_t own, int smoke)
+led_pattern_t led_pick(int flash, int lamp, led_pattern_t own, int released, int smoke)
 {
     if (flash)
         return flash > 1 ? LED_FLASH_RED_FAST : LED_FLASH_RED;
@@ -96,18 +97,20 @@ led_pattern_t led_pick(int flash, int lamp, led_pattern_t own, int smoke)
     }
     if (own != LED_OFF)
         return own;
+    if (released)
+        return LED_BLINK_MAGENTA;
     return smoke ? LED_SOLID_SKYBLUE : LED_OFF;
 }
 
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-static int in_flash, in_lamp = IND_OFF, in_smoke;
+static int in_flash, in_lamp = IND_OFF, in_released, in_smoke;
 static led_pattern_t in_own = LED_OFF;
 static int shown = -1;                  /* the light last written; -1: none yet */
 
 /* Called with mu held. */
 static void show(void)
 {
-    led_pattern_t p = led_pick(in_flash, in_lamp, in_own, in_smoke);
+    led_pattern_t p = led_pick(in_flash, in_lamp, in_own, in_released, in_smoke);
     if ((int)p == shown)
         return;
     shown = (int)p;
@@ -147,6 +150,14 @@ void led_controller(int lamp)
 {
     pthread_mutex_lock(&mu);
     in_lamp = lamp;
+    show();
+    pthread_mutex_unlock(&mu);
+}
+
+void led_motors_released(int on)
+{
+    pthread_mutex_lock(&mu);
+    in_released = on;
     show();
     pthread_mutex_unlock(&mu);
 }

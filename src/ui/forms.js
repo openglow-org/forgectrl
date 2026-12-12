@@ -26,6 +26,7 @@ var FIELDS_BASE = [
   'gfcloud_home_y',
   'manual_home_x',
   'manual_home_y',
+  'manual_home_release',
   'envelope_x_mm',
   'envelope_y_mm',
   'gfcloud_home_timeout_s',

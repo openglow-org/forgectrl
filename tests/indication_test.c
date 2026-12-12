@@ -19,6 +19,7 @@
 #define _GNU_SOURCE
 #include "../src/indication.h"
 
+#include <fcntl.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -51,6 +52,10 @@ void led_controller(int lamp)
         atomic_store(&saw_off, 1);
     atomic_store(&light_lamp, lamp);
 }
+
+/* And the release of the motors, as the thread hands it over. */
+static atomic_int light_released = -1;
+void led_motors_released(int on) { atomic_store(&light_released, on); }
 
 static char dir[] = "/tmp/indication-test-XXXXXX";
 
@@ -165,6 +170,21 @@ int main(void)
     CHECK(atomic_load(&light_lamp) == IND_OFF && mono() - t0 < 0.35,
           "an off that stands is, within 0.35 s");
     grbl_running = 0;
+
+    /* The release's marker, with no controller running. */
+    char marker[128];
+    snprintf(marker, sizeof(marker), "%s/motors.released", dir);
+    until = mono() + 2.0;
+    while (atomic_load(&light_released) != 0 && mono() < until)
+        usleep(1000);
+    CHECK(atomic_load(&light_released) == 0, "no marker: the light is told the motors are not released");
+    close(open(marker, O_CREAT | O_WRONLY, 0644));
+    t0 = mono();
+    while (atomic_load(&light_released) != 1 && mono() < t0 + 2.0)
+        usleep(1000);
+    CHECK(atomic_load(&light_released) == 1 && mono() - t0 < 0.15,
+          "the release's marker is handed to the light within 0.15 s, with no controller running");
+    unlink(marker);
 
     char path[128];
     snprintf(path, sizeof(path), "%s/grbl.state", dir);

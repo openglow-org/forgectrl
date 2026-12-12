@@ -870,6 +870,7 @@ static const struct {
     { "gfcloud_home_y",         valid_mm,          0 },
     { "manual_home_x",          valid_mm_nonneg,   0 },
     { "manual_home_y",          valid_mm_nonneg,   0 },
+    { "manual_home_release",    valid_bool,        0 },
     { "envelope_x_mm",          valid_envelope,    0 },
     { "envelope_y_mm",          valid_envelope,    0 },
     { "gfcloud_home_timeout_s", valid_timeout,     0 },
