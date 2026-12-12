@@ -2972,7 +2972,7 @@ static int cb_cool_state(const struct _u_request *req,
      * vocabulary or absent (off, no why). */
     const char *lamp = setting_param(req, "lamp"), *why = setting_param(req, "why");
     if (lamp && indication_lamp_parse(lamp) < 0)
-        return reply_error(res, 400, "lamp must be off, press, run, wait, act or alarm");
+        return reply_error(res, 400, "lamp must be off, press, run, wait, act, alarm, resume or armed");
     if (why && indication_why_parse(why) < 0)
         return reply_error(res, 400, "why must be empty, arm, pause, cooling, feed, service, sender, mcode, "
                                      "lid or alarm");
