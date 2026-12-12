@@ -28,7 +28,7 @@
 #include "curverec.h"
 #include "fflog.h"
 #include "jobrun.h"
-#include "led.h"
+#include "indication.h"
 #include "lens.h"
 #include "lenshome.h"
 #include "paths.h"
@@ -591,16 +591,16 @@ static void gen_sample(void *ctx, const jobstream_sample_t *s)
         g->lit = 1;
     }
     g->lit_now = lit_now;
-    /* The press: the controller breathes the button white for its arm
-     * wait and stops at the press, so a breathing button before the
-     * first discharge is the press this job waits for. The page shows
+    /* The press: the controller says press through its arm wait and stops
+     * at the press (indication.h), so that word before the first
+     * discharge is the press this job waits for. The page shows
      * it as a prompt with the seconds from the moment it starts,
      * and takes it down the moment it stops (the press taken)
      * or the tube lights: the button is read at every sample, so the
      * prompt never stands over a press already made, which an operator
      * would answer with another press, and a press during the job pauses
      * it. */
-    int led = g->lit ? 0 : led_asks_press();
+    int led = g->lit ? 0 : indication_asks_press();
     if (g->press_open && (g->lit || led == 0)) {
         wiz_wait_close();
         g->press_open = 0;
@@ -608,7 +608,7 @@ static void gen_sample(void *ctx, const jobstream_sample_t *s)
     if (!g->lit && !g->press_open && led == 1) {
         g->press_open = 1;
         g->t_led0 = s->t;
-        wiz_wait_open("press", "The button is breathing white. Press it now: the laser fires after "
+        wiz_wait_open("press", "The button is breathing green. Press it now: the laser fires after "
                                "your press.", (int)WAIT_TIMEOUT_S);
     }
     if (s->t - g->last_phase >= 1.0) {
@@ -916,7 +916,7 @@ static void run_focus(void)
     snprintf(text, sizeof(text),
              "The lens is on its hall reference. Twelve %s lines burn heavy, the lens stepped "
              "from %s above the reference to %s below it%s. "
-             "Lid closed. Continue, then press the button when it lights white; this page "
+             "Lid closed. Continue, then press the button when it breathes green; this page "
              "says when.",
              wiz_len(sheet_ladder_len(sheet_card("laser.focus")), u1, sizeof(u1)),
              wiz_len(up / z_spm, u2, sizeof(u2)),
@@ -1043,7 +1043,7 @@ static void run_floor(void)
     char text[320], u1[32];
     snprintf(text, sizeof(text),
              "Twelve %s rungs from 2 to 24 percent density, the floor and the dose curve off for "
-             "the rungs. Lid closed. Continue, then press the button when it lights white; this "
+             "the rungs. Lid closed. Continue, then press the button when it breathes green; this "
              "page says when.",
              wiz_len(sheet_ladder_len(sheet_card("laser.floor")), u1, sizeof(u1)));
     if (wiz_ask_continue("floor-arm", text) != 0)

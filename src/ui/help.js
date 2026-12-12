@@ -214,8 +214,8 @@ var HELP = {
     t: 'Laser arming',
     d: 'usage/grbl-mode/',
     p: [
-      'A job that fires the laser waits for the physical button before its first fire: the button breathes white while it waits for your press. If nobody presses within the button wait the job is refused.',
-      'The button is solid white while the machine moves. Slow flashing red means firing is blocked: this page says why, and a fault that ended a job has to be acknowledged here before the next job can fire.',
+      'A job that fires the laser waits for the physical button before its first fire: the button breathes green while it waits for your press, and is solid green from your press to the end of the job. A paused job blinks green while one press resumes it, and breathes green once it needs a press to arm the laser again. If nobody presses within the button wait the job is refused.',
+      'The button is solid white while the machine moves with the laser not armed, and sky blue while the fans clear the smoke after a job. Slow flashing red means firing is blocked: this page says why, and a fault that ended a job has to be acknowledged here before the next job can fire.',
       'Once armed, the window closes after the disarm grace with the laser off, and the next job asks again. While a job runs the button pauses it, and pressing again resumes.'
     ]
   },

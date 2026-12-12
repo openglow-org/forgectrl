@@ -76,12 +76,11 @@ const char *wiz_len(double mm, char *buf, size_t n);
 /* -1 when the text is not a plain decimal number. */
 double wiz_len_mm(const char *text);
 
-/* The controller, through the supervisor, with the button LED: while a
- * wizard holds the machine with no controller running the button
- * breathes white ("the machine is working"); the LED is handed back
- * dark before any controller starts, since a controller drives it
- * itself (white for its arm wait). wiz_led_attention lights it amber
- * while the wizard waits for the lid, and puts the working light back. */
+/* The controller, through the supervisor, with the button's light: while
+ * a wizard holds the machine with no controller running the button is
+ * solid white ("the machine is working"), released before any controller
+ * starts. wiz_led_attention lights it amber while the wizard waits for
+ * the lid, and puts the working light back. */
 int wiz_controller_stop(void);
 void wiz_controller_start(void);
 /* The check needs a controller of its own: -1, the step ended in the

@@ -118,7 +118,7 @@ static struct {
 static int seq_counter;
 static void finish_err(const char *fmt, ...);
 /* The wizard holds the machine with no controller running: the button
- * breathes white until the controller is handed the LED back. */
+ * is solid white until the controller starts again. */
 static char lease_owner[LEASE_OWNER_MAX];    /* the machine lease the running wizard holds */
 static int lease_held;                        /* a package's check holds none */
 static int machine_held;

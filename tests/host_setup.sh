@@ -1669,12 +1669,6 @@ teal && bad "the button breathes teal before the press's reservation is in force
 if until_ok 50 teal; then
     ok "the button breathes teal: red off, green and blue lit and pulsing"
 else bad "the button LEDs: targets $(led 1 target)/$(led 2 target)/$(led 3 target), pulse_on $(led 2 pulse_on)/$(led 3 pulse_on)"; fi
-# The cooling engine's red flash ends dark, over whatever stood: the take
-# the page polls puts the teal back while the press is asked for.
-for c in 1 2 3; do echo 0 > "$T/leds/button_led_$c/target"; echo 0 > "$T/leds/button_led_$c/pulse_on"; done
-post /wiz/advisories/press/take "$TOKEN" > /dev/null
-teal && ok "a red flash that ended dark over the press step: the press status puts the teal back" \
-    || bad "after a dark button, the press status left targets $(led 1 target)/$(led 2 target)/$(led 3 target), pulse_on $(led 2 pulse_on)/$(led 3 pulse_on)"
 # A page that stops polling (this daemon renews for GF_PRESS_RES_S=3 s):
 # the wait ends, and the teal it lit goes out with it.
 sleep 4

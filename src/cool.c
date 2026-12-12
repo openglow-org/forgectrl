@@ -332,6 +332,12 @@ static int engine_run = 0;
 /* Controller report (HTTP thread writes, engine thread reads). */
 static int rep_mode = 0;               /* 0 idle, 1 run, 2 cooldown */
 static int rep_armed = 0;
+/* The run session the reports describe has had an open window, and a
+ * report has ended such a session since the engine last took the report:
+ * the smoke clear is the next tick's to start, and the button's light has
+ * it from the report on, so the job's light goes straight to sky blue. */
+static int rep_session_armed = 0;
+static int smoke_due = 0;
 static long rep_duty[3] = {-1, -1, -1}; /* air_assist, exhaust, intake */
 static cool_limits_t rep_lim = {-1, -1, -1, -1, -1}; /* <= 0 = absent */
 static double rep_at = -1.0;           /* CLOCK_MONOTONIC; <0 = never */
@@ -2326,12 +2332,8 @@ double cool_button_on_file_s(void)
  * job's resume is the operator's (a press, or the window the operator armed
  * still open). Nothing here survives a restart.
  *
- * The flash stands over any pattern a controller writes: it is checked every
- * tick and put back, never rewritten while it stands, which would restart its
- * period. When nothing wants it any more the engine puts out only its own:
- * a button that no longer reads as the flash was written by another owner
- * since the last tick, and is left as that owner set it. A pattern the
- * flash covered comes back from its owner (led_keep).
+ * The flash stands over every other light of the button (led.c), which
+ * comes back when nothing wants the flash any more.
  *
  * A fault that clears on its own still gets said: a notice with its type and
  * its times stands on the panel until it is dismissed. It blocks nothing and
@@ -2348,37 +2350,6 @@ static char attn_verdict[COOL_VERDICT_MAX];
 static char attn_reason[COOL_REASON_MAX];
 static double attn_at = 0.0;
 static double attn_cleared_at = 0.0;
-static int attn_lamp_up = 0;
-/* The smoke clear's light is up, or may be: a start finds whatever the
- * engine ahead of it left, so the first pass outside a smoke clear puts
- * out a sky blue that stands. */
-static int smoke_lamp_up = 1;
-
-/* The smoke clear's light: solid sky blue on the button while the phase
- * runs after a job and nothing else wants the button. It is written only
- * to a button that read dark on SMOKE_LAMP_DARK_TICKS passes in a row, so
- * a controller's light and the red flash stand over it, the dark moment
- * between two of a controller's lights (a print's run and its park) does
- * not flash it, and it comes back once the button stays dark again. At
- * the phase's end the engine puts out only its own: a button that does
- * not read as the sky blue is another owner's and is left as it is. */
-#define SMOKE_LAMP_DARK_TICKS 2
-static int smoke_dark_ticks = 0;
-
-static void smoke_lamp(int want)
-{
-    if (want) {
-        smoke_dark_ticks = led_dark() == 1 ? smoke_dark_ticks + 1 : 0;
-        if (smoke_dark_ticks >= SMOKE_LAMP_DARK_TICKS)
-            led_set(LED_SOLID_SKYBLUE);
-        smoke_lamp_up = 1;
-    } else if (smoke_lamp_up) {
-        smoke_lamp_up = 0;
-        smoke_dark_ticks = 0;
-        if (led_skyblue_up() == 1)
-            led_release();
-    }
-}
 
 typedef struct {
     unsigned seq;
@@ -2574,25 +2545,15 @@ static void attention_tick(const char *verdict)
      * verdicts, a cleared one that waits for the acknowledgment, a motion
      * fault). */
     int fast = attn_live_fail;
+    int smoke = cool_state == Cool_Smoke || smoke_due;
     pthread_mutex_unlock(&mu);
 
-    if (want) {
-        /* A red already at the wanted period is left alone: a rewrite
-         * restarts its period. */
-        if (led_red_period() != (fast ? LED_FLASH_RED_FAST_MS : LED_FLASH_RED_MS))
-            led_set(fast ? LED_FLASH_RED_FAST : LED_FLASH_RED);
-        attn_lamp_up = 1;
-    } else if (attn_lamp_up) {
-        attn_lamp_up = 0;
-        /* Only the flash is the engine's to put out. One that cannot be
-         * read is put out too: a red left flashing would say firing is
-         * blocked when it is not. */
-        if (led_red_up() != 0)
-            led_release();
-    }
-    /* A session with no armed window has a smoke clear of no length: the
-     * phase is over inside the tick that began it, ahead of this pass. */
-    smoke_lamp(cool_state == Cool_Smoke);
+    led_fault(want ? (fast ? 2 : 1) : 0);
+    /* The smoke clear's light: sky blue on the button while the phase runs
+     * after a job and nothing else wants the button. A session with no
+     * armed window has a smoke clear of no length: the phase is over
+     * inside the tick that began it, ahead of this pass. */
+    led_smoke(smoke);
 }
 
 void cool_attention_state(cool_attention_t *a)
@@ -3013,6 +2974,7 @@ static void engine_tick_body(void)
     int mode = rep_mode, armed = rep_armed;
     unsigned long long win = rep_window;
     double at = rep_at;
+    smoke_due = 0;                      /* this tick has the report that ended the session */
     long duty[3] = {rep_duty[0], rep_duty[1], rep_duty[2]};
     cool_limits_t hdr = rep_lim;
     pthread_mutex_unlock(&mu);
@@ -4466,6 +4428,16 @@ static int state_report(int checked, unsigned gen, const char *mode, int armed,
     double now = mono_s();
     int was_open = coolfmt_armed(rep_armed, rep_at < 0 ? -1 : now - rep_at, REPORT_TIMEOUT_S);
     int opens = armed && !was_open;
+    /* The session as the engine's tick reads it: run, or an open window. */
+    int was_run = rep_at >= 0 && now - rep_at <= REPORT_TIMEOUT_S && (rep_mode == 1 || rep_armed);
+    int runs = m == 1 || armed;
+    if (runs && !was_run)
+        rep_session_armed = 0;
+    if (runs && armed)
+        rep_session_armed = 1;
+    int smoke_now = was_run && !runs && rep_session_armed;
+    if (smoke_now)
+        smoke_due = 1;
     if (opens) {
         unsigned long long id = (unsigned long long)(now * 1000.0);
         rep_window = id > rep_window ? id : rep_window + 1;
@@ -4488,6 +4460,8 @@ static int state_report(int checked, unsigned gen, const char *mode, int armed,
     if (!armed || opens)
         ack_withdraw();
     pthread_mutex_unlock(&pub_mu);
+    if (smoke_now)
+        led_smoke(1);
     return 0;
 }
 

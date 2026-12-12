@@ -9,10 +9,14 @@
 
 #include <stddef.h>
 
-/* The lamp: off, press (a job waits for the press), run, wait (a job waits
- * on the machine), act (a job is held for the operator), alarm (the
- * controller is in an alarm). */
-typedef enum { IND_OFF = 0, IND_PRESS, IND_RUN, IND_WAIT, IND_ACT, IND_ALARM, IND_LAMP_N } ind_lamp_t;
+/* The lamp: off, press (the laser is not armed, and a press arms it and
+ * starts or continues the job), run (the machine moves, not armed), wait
+ * (a job waits on the machine), act (a job is held for the operator),
+ * alarm (the controller is in an alarm), resume (armed and paused: a press
+ * starts motion), armed (armed, from the press to the job's end). */
+typedef enum {
+    IND_OFF = 0, IND_PRESS, IND_RUN, IND_WAIT, IND_ACT, IND_ALARM, IND_RESUME, IND_ARMED, IND_LAMP_N
+} ind_lamp_t;
 /* Why, beside the lamp: none, arm, pause, cooling, feed, service, sender,
  * mcode, lid, alarm. */
 typedef enum {
@@ -45,5 +49,16 @@ void indication_now(int *lamp, int *why);
 void indication_get(char *lamp, size_t ln, char *why, size_t wn);
 /* "indication":{"lamp":"...","why":"..."}, the member /status carries. */
 int indication_json(char *buf, size_t len);
+/* Whether the running controller's job waits for the press that arms it. */
+int indication_asks_press(void);
+/* Starts the thread that hands the controller's lamp to the button's light
+ * (led_controller) every INDICATION_LIGHT_MS. An off that follows a light is
+ * handed over once it has stood for INDICATION_OFF_HOLD_MS: a controller
+ * says off for an instant between two lights (a move's end and the arm that
+ * follows it, a window that closes under a held job), and the button shows
+ * neither dark nor the smoke clear's light in between. */
+#define INDICATION_LIGHT_MS 50
+#define INDICATION_OFF_HOLD_MS 200
+void indication_start(void);
 
 #endif

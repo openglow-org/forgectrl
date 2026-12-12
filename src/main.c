@@ -4504,6 +4504,7 @@ int main(int argc, char **argv)
     events_init();
     sound_switches = machine_switch_bits;
     sound_start();          /* reads the engine and the supervisor: after both */
+    indication_start();     /* the same two */
     mcode_init();
     senderout_init();
     status_senderout_json = senderout_json;

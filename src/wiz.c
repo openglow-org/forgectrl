@@ -996,20 +996,11 @@ int cb_wiz_press_take(const struct _u_request *req, struct _u_response *res, voi
         state = "pressed";
     } else if (!strcmp(state, "waiting")) {
         /* The press is still asked for: this poll keeps its reservation
-         * (a page that stops polling loses it, and the wait with it), and
-         * the teal once in force, should the cooling engine's red flash
-         * have stood over it and ended dark, written under press_mu while
-         * the wait is in force. A wait that ended has put its light and
-         * its reservation away itself (wiz_press_ended);
-         * the request stands to its own end, and its holder may ask
-         * again meanwhile. */
+         * (a page that stops polling loses it, and the wait with it). A
+         * wait that ended has put its light and its reservation away
+         * itself (wiz_press_ended); the request stands to its own end, and
+         * its holder may ask again meanwhile. */
         btnres_renew(BTNRES_SETUP, press_res_s());
-        char jwhy[160];
-        int job = job_takes_button(jwhy, sizeof(jwhy));
-        pthread_mutex_lock(&press_mu);
-        if (press_in_force && !job && !strcmp(button_state(), "waiting"))
-            led_keep(LED_BREATHE_TEAL);
-        pthread_mutex_unlock(&press_mu);
     }
     /* pressed: this browser's press was taken (this host's: the press
      * is on record). */

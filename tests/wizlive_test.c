@@ -188,16 +188,16 @@ int jobrun_sync(const jobrun_cfg_t *cfg, jobstream_run_t *run, char *err, size_t
         err[0] = '\0';
     return -1;
 }
-static int led_breathes;                /* led_asks_press's answer */
-int led_asks_press(void) { return led_breathes; }
+static int led_breathes;                /* indication_asks_press's answer */
+int indication_asks_press(void) { return led_breathes; }
 int grbl_settings_text(char *buf, size_t len) { (void)buf; (void)len; return -1; }
 int machine_lid_closed(void) { return 0; }
 int settings_get(const char *key, char *val, size_t len) { (void)key; (void)val; (void)len; return -1; }
 
 /* --- the cases -------------------------------------------------------- */
 
-/* One sample of a live burn: its time, the tube's current, and the button as
- * the LED class reads it. */
+/* One sample of a live burn: its time, the tube's current, and whether the
+ * controller says press. */
 static void sample_at(gen_t *g, double t, long hv, int breathes)
 {
     jobstream_sample_t s;

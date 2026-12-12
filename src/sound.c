@@ -23,7 +23,7 @@
  *   4. double: the lamp becomes act (for anything but the lid), or press
  *      straight from wait. At once and every SOUND_DOUBLE_EVERY_S,
  *      SOUND_DOUBLE_PLAYS in all, while the lamp and why stay.
- *   5. falling, once: the lamp becomes wait straight from run.
+ *   5. falling, once: the lamp becomes wait straight from run or armed.
  *
  * A press of the machine's button while rule 1 or 2 sounds stops the sound
  * and silences both for the rest of that fault episode (until the latch is
@@ -123,7 +123,7 @@ void sound_decide(sound_sched_t *s, const sound_in_t *in, double now, sound_out_
 
     /* 3 to 5: the controller's edges, read whatever stands above them. */
     int buzz_due = (in->motion_fault && !s->motion) || (in->lamp == IND_ALARM && s->lamp != IND_ALARM);
-    int falling_due = in->lamp == IND_WAIT && s->lamp == IND_RUN;
+    int falling_due = in->lamp == IND_WAIT && (s->lamp == IND_RUN || s->lamp == IND_ARMED);
     int changed = in->lamp != s->lamp || in->why != s->why;
     if (changed) {
         s->dbl_left = 0;

@@ -736,8 +736,6 @@ void cool_controller_stopped(void) { engine_stops++; }
 double cool_report_age(void) { return -1.0; }
 void led_set(led_pattern_t p) { led_last = (int)p; led_lit = 1; }
 void led_release(void) { led_lit = 0; }
-static int led_kept = -1, led_keeps;    /* the pattern led_keep was last given, and how often */
-void led_keep(led_pattern_t p) { led_kept = (int)p; led_keeps++; }
 
 /* The lens hunt: its marker, its answer, and the lever or the lid that
  * may land while it steps. It honors its stop input as lenshome.c does
@@ -1259,14 +1257,6 @@ int main(void)
               strstr(st, "\"controller\":\"waiting\"") != NULL, "/mode says waiting, and that the lid is open");
     }
     CHECK(led_last == LED_BLINK_AMBER, "the button blinks amber");
-    {
-        /* The amber is written once; the cooling engine's red flash stands
-         * over it and ends dark, so every pass of the wait keeps it. */
-        int keeps = led_keeps;
-        tick();
-        tick();
-        CHECK(led_keeps == keeps + 2 && led_kept == LED_BLINK_AMBER, "and every pass of the wait keeps the amber");
-    }
     enclosure_open = 0;
     tick();
     CHECK(probes == 1 && child_pid == 0, "the lid closed: the probe runs first");

@@ -1,33 +1,35 @@
 /*
- * led_test.c - host unit test for the button LED's two readers
+ * led_test.c - host unit test for the button's light
  * Copyright 2026 514 LLC d/b/a OpenGlow
  * Written by Scott Wiederhold
  * SPDX-License-Identifier: MIT
  *
  * led.c against plain files under the test hook GF_LED_ROOT, in the LED
  * class's shape: button_led_{1,2,3}/{target,speed,pulse_on,pulse_off}.
- * The cooling engine asks led_red_up() before it writes the red flash
- * again, and a wizard asks led_asks_press() before it takes a press as
- * the job's, so what each says of a lamp is a rule:
+ * The rules:
  *
- *   A. no LED class to read: both answer -1
- *   B. dark: neither
- *   C. breathing white, as a controller writes it while a job waits for
- *      the press: the press is asked for, and that is not the red
- *   D. solid white, as a controller writes it while the machine moves,
- *      its targets read back as the kernel settles them, and as led_set
- *      writes it: neither
- *   E. the red flash, as led_set writes it: the red, and no press asked;
- *      the fast red flash the same, each read back by its own period
- *      (led_red_period, which the engine compares before a rewrite)
- *   F. another pattern's green and blue left lit under a pulsing red: not
- *      the red
+ *   A. the first light is written whatever the LED held
+ *   B. the light for the inputs (led_pick): the fault's red flash over
+ *      everything; each word of the controller's; forgectrl's own light
+ *      under a controller's word and over the smoke clear; sky blue
+ *      through the smoke clear; dark
+ *   C. each of the job's lights as written: solid white, breathing green
+ *      at twice the pace of a 3.6 s breath or faster, solid green, green
+ *      blinking at 2 Hz, sky blue; every solid light and dark fade at the
+ *      trigger's fastest
+ *   D. one light goes straight to the next: a channel lit in both is
+ *      written once, never dark on the way
+ *   E. a light that stands is not written again, so its pulse is not
+ *      restarted
+ *   F. forgectrl's own light comes back when the fault's flash ends
  */
 #define _GNU_SOURCE
+#include "../src/indication.h"
 #include "../src/led.h"
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/inotify.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -54,7 +56,6 @@ static int get(int ch, const char *attr)
     }
     return val;
 }
-#define target(ch) get(ch, "target")
 
 static void put(int ch, const char *attr, int val)
 {
@@ -67,17 +68,18 @@ static void put(int ch, const char *attr, int val)
     }
 }
 
-/* A lamp as some writer left it: each channel's target, and one pulse for
- * the channels that pulse (0: none). */
-static void lamp(int r, int g, int b, int pulse_r, int pulse_g, int pulse_b)
+/* The LED reads as these targets, every lit channel pulsing pulse_ms on
+ * and off (0: none pulses), every channel fading at speed. */
+static int reads(int r, int g, int b, int pulse_ms, int speed)
 {
-    const int target[3] = { r, g, b }, pulse[3] = { pulse_r, pulse_g, pulse_b };
+    const int rgb[3] = { r, g, b };
     for (int ch = 1; ch <= 3; ch++) {
-        put(ch, "target", target[ch - 1]);
-        put(ch, "speed", 64);
-        put(ch, "pulse_on", pulse[ch - 1]);
-        put(ch, "pulse_off", pulse[ch - 1]);
+        int pulse = rgb[ch - 1] ? pulse_ms : 0;
+        if (get(ch, "target") != rgb[ch - 1] || get(ch, "speed") != speed ||
+            get(ch, "pulse_on") != pulse || get(ch, "pulse_off") != pulse)
+            return 0;
     }
+    return 1;
 }
 
 int main(void)
@@ -88,112 +90,107 @@ int main(void)
         return 1;
     }
     setenv("GF_LED_ROOT", root, 1);
-
-    printf("A. no LED class to read\n");
-    CHECK(led_asks_press() == -1 && led_red_up() == -1, "both answer -1");
-
     for (int ch = 1; ch <= 3; ch++) {
         char dir[160];
         snprintf(dir, sizeof(dir), "%s/button_led_%d", root, ch);
         mkdir(dir, 0755);
     }
 
-    printf("B. dark\n");
-    lamp(0, 0, 0, 0, 0, 0);
-    CHECK(led_asks_press() == 0 && led_red_up() == 0, "no press asked, no red");
+    printf("A. the first light\n");
+    for (int ch = 1; ch <= 3; ch++) {   /* a light the daemon before this one left */
+        put(ch, "target", 255);
+        put(ch, "speed", 12);
+        put(ch, "pulse_on", 1800);
+        put(ch, "pulse_off", 1800);
+    }
+    led_smoke(0);
+    CHECK(reads(0, 0, 0, 0, LED_FADE_FAST), "nothing wants the button: written dark over what the LED held");
 
-    printf("C. breathing white\n");
-    lamp(LED_WHITE_R, LED_WHITE_G, LED_WHITE_B, 1800, 1800, 1800);
-    CHECK(led_asks_press() == 1, "the press is asked for");
-    CHECK(led_red_up() == 0, "and that is not the red");
+    printf("B. the light for the inputs\n");
+    static const struct { int lamp; led_pattern_t light; const char *msg; } words[] = {
+        { IND_PRESS, LED_BREATHE_GREEN, "press: breathing green" },
+        { IND_RESUME, LED_BLINK_GREEN, "resume: blinking green" },
+        { IND_ARMED, LED_ARMED_GREEN, "armed: solid green" },
+        { IND_RUN, LED_SOLID_WHITE, "run: solid white" },
+        { IND_WAIT, LED_SOLID_AMBER, "wait: solid amber" },
+        { IND_ACT, LED_BLINK_AMBER, "act: blinking amber" },
+        { IND_ALARM, LED_SOLID_RED, "alarm: solid red" },
+    };
+    for (size_t i = 0; i < sizeof(words) / sizeof(*words); i++) {
+        CHECK(led_pick(0, words[i].lamp, LED_BREATHE_TEAL, 1) == words[i].light, words[i].msg);
+        if (led_pick(1, words[i].lamp, LED_BREATHE_TEAL, 1) != LED_FLASH_RED ||
+            led_pick(2, words[i].lamp, LED_BREATHE_TEAL, 1) != LED_FLASH_RED_FAST)
+            CHECK(0, "the fault's flash stands over the controller's word");
+    }
+    CHECK(led_pick(1, IND_OFF, LED_OFF, 1) == LED_FLASH_RED && led_pick(2, IND_OFF, LED_OFF, 0) == LED_FLASH_RED_FAST,
+          "the fault's flash, slow and fast, over the smoke clear and a dark button");
+    CHECK(led_pick(0, IND_OFF, LED_BREATHE_TEAL, 1) == LED_BREATHE_TEAL,
+          "forgectrl's own light under a controller that says off, over the smoke clear");
+    CHECK(led_pick(0, IND_OFF, LED_OFF, 1) == LED_SOLID_SKYBLUE, "the smoke clear alone: sky blue");
+    CHECK(led_pick(0, IND_OFF, LED_OFF, 0) == LED_OFF, "nothing: dark");
 
-    printf("D. solid white\n");
-    lamp(LED_WHITE_R, LED_WHITE_G, LED_WHITE_B, 0, 0, 0);
-    CHECK(led_asks_press() == 0 && led_red_up() == 0, "no press asked, no red");
-    led_set(LED_SOLID_WHITE);           /* as the probe and a setup step write it */
-    CHECK(led_asks_press() == 0 && led_red_up() == 0 && led_dark() == 0,
-          "led_set's solid white: lit, no pulse, so no press asked and no red");
-    CHECK(target(1) == 200 && target(2) == 255 && target(3) == 255,
-          "led_set's solid white is red 200, green 255, blue 255");
+    printf("C. the job's lights as written\n");
+    led_controller(IND_RUN);
+    CHECK(reads(LED_WHITE_R, LED_WHITE_G, LED_WHITE_B, 0, LED_FADE_FAST), "run: solid white at the fast fade");
+    led_controller(IND_PRESS);
+    CHECK(reads(0, 255, 0, LED_BREATHE_GREEN_MS, LED_BREATHE_GREEN_SPEED), "press: green alone, breathing");
+    CHECK(2 * LED_BREATHE_GREEN_MS <= 3600 / 2, "one breath is half of 3.6 s or less");
+    led_controller(IND_ARMED);
+    CHECK(reads(0, 255, 0, 0, LED_FADE_FAST), "armed: green alone, solid, at the fast fade");
+    led_controller(IND_RESUME);
+    CHECK(reads(0, 255, 0, LED_BLINK_GREEN_MS, LED_FADE_FAST), "resume: green alone, blinking, at the fast fade");
+    CHECK(LED_BLINK_GREEN_MS % LED_PULSE_STEP_MS == 0 && 2 * LED_BLINK_GREEN_MS >= 480 && 2 * LED_BLINK_GREEN_MS <= 520,
+          "one blink is a whole number of the kernel's steps, on and off, and 2 Hz within one step");
+    led_controller(IND_OFF);
+    led_smoke(1);
+    CHECK(reads(LED_SKYBLUE_R, LED_SKYBLUE_G, LED_SKYBLUE_B, 0, LED_FADE_FAST), "the smoke clear: sky blue at the fast fade");
+    CHECK(LED_FADE_FAST == 160, "the fast fade is the trigger's fastest speed");
 
-    printf("E. the red flash\n");
-    led_set(LED_FLASH_RED);
-    CHECK(led_red_up() == 1, "the red stands");
-    CHECK(led_asks_press() == 0, "and asks for no press");
-
-    CHECK(led_red_period() == LED_FLASH_RED_MS, "the slow red reads its period");
-    led_set(LED_FLASH_RED_FAST);
-    CHECK(target(1) == 255 && target(2) == 0 && target(3) == 0, "the fast red is red 255 alone");
-    CHECK(get(1, "pulse_on") == 240 && get(1, "pulse_off") == 240 && get(1, "speed") == 160,
-          "pulsing 240 ms on, 240 ms off, speed 160");
-    CHECK(LED_FLASH_RED_MS % LED_PULSE_STEP_MS == 0 && LED_FLASH_RED_FAST_MS % LED_PULSE_STEP_MS == 0,
-          "each red period is a whole number of the kernel's steps, so it reads back as written");
-    CHECK(led_red_up() == 1 && led_asks_press() == 0, "the fast red is the red too, and asks for no press");
-    CHECK(led_red_period() == LED_FLASH_RED_FAST_MS, "and reads its own period");
-
-    printf("F. green and blue left lit under a pulsing red\n");
-    lamp(255, 255, 255, 1000, 0, 0);
-    CHECK(led_red_up() == 0 && led_asks_press() == 0, "not the red, and no press asked");
-    CHECK(led_red_period() == 0, "and no red's period");
-
-    /* The red flash stands over every pattern forgectrl writes and leaves
-     * the button dark when it ends, so the owner of a pattern written once
-     * keeps it: led_keep() writes it again over a dark button, and never
-     * over a light that stands. */
-    printf("G. dark, as the keeper reads it\n");
-    lamp(0, 0, 0, 0, 0, 0);
-    CHECK(led_dark() == 1, "nothing pulsing, every target at 0: dark");
-    lamp(0, 0, 0, 1000, 0, 0);
-    CHECK(led_dark() == 0, "a pulsing channel is not dark, whatever its target");
-    lamp(0, 0, 40, 0, 0, 0);
-    CHECK(led_dark() == 0, "one channel lit is not dark");
+    printf("D. one light straight to the next\n");
     {
+        /* Green is lit in both lights: its target is written once in the
+         * change, the new level, so it was never written dark between. */
         char path[160];
-        lamp(0, 0, 0, 0, 0, 0);
         snprintf(path, sizeof(path), "%s/button_led_2/target", root);
-        unlink(path);
-        CHECK(led_dark() == -1, "a channel that cannot be read: no answer");
-        led_keep(LED_BLINK_AMBER);
-        CHECK(led_red_up() == 0 && led_dark() == -1, "and the keeper writes nothing on no answer");
-        lamp(0, 0, 0, 0, 0, 0);
+        int ino = inotify_init1(IN_NONBLOCK);
+        led_controller(IND_ARMED);          /* solid green over the sky blue */
+        CHECK(reads(0, 255, 0, 0, LED_FADE_FAST), "armed over the smoke clear: solid green");
+        int wd = inotify_add_watch(ino, path, IN_CLOSE_WRITE);
+        led_controller(IND_OFF);            /* the job ends in the smoke clear */
+        CHECK(reads(LED_SKYBLUE_R, LED_SKYBLUE_G, LED_SKYBLUE_B, 0, LED_FADE_FAST),
+              "the job's end in the smoke clear: sky blue");
+        char ev[1024];
+        ssize_t n = read(ino, ev, sizeof(ev));
+        CHECK(wd >= 0 && n == (ssize_t)sizeof(struct inotify_event),
+              "and green's target was written once in that change: no dark between the two");
+        close(ino);
+        led_controller(IND_RUN);
+        CHECK(reads(LED_WHITE_R, LED_WHITE_G, LED_WHITE_B, 0, LED_FADE_FAST), "a move in the smoke clear: white");
+        led_controller(IND_OFF);
+        CHECK(reads(LED_SKYBLUE_R, LED_SKYBLUE_G, LED_SKYBLUE_B, 0, LED_FADE_FAST), "and sky blue again after it");
+        led_smoke(0);
+        CHECK(reads(0, 0, 0, 0, LED_FADE_FAST), "the smoke clear over: dark");
     }
 
-    printf("G2. the smoke clear's sky blue, as led_set writes it\n");
-    led_set(LED_SOLID_SKYBLUE);
-    CHECK(led_skyblue_up() == 1 && led_dark() == 0 && led_red_up() == 0 && led_asks_press() == 0,
-          "solid sky blue: lit, not the red, no press asked");
-    lamp(0, 128, 255, 0, 0, 0);         /* the levels the controllers leave standing */
-    CHECK(led_skyblue_up() == 1, "red 0, green 128, blue 255 and nothing pulsing reads as it");
-    lamp(0, 128, 255, 0, 340, 340);
-    CHECK(led_skyblue_up() == 0, "the same levels pulsing are another light");
-    lamp(LED_WHITE_R, LED_WHITE_G, LED_WHITE_B, 0, 0, 0);
-    CHECK(led_skyblue_up() == 0, "solid white is not it");
-    lamp(0, 0, 0, 0, 0, 0);
-    CHECK(led_skyblue_up() == 0, "and a dark button is not it");
-    {
-        char path[160];
-        snprintf(path, sizeof(path), "%s/button_led_3/pulse_on", root);
-        unlink(path);
-        CHECK(led_skyblue_up() == -1, "a channel that cannot be read: no answer");
-        lamp(0, 0, 0, 0, 0, 0);
-    }
+    printf("E. a light that stands is not written again\n");
+    led_fault(1);
+    CHECK(reads(255, 0, 0, LED_FLASH_RED_MS, LED_FADE_FAST), "the slow red flash");
+    put(1, "pulse_on", 7);              /* a mark a rewrite would take away */
+    led_fault(1);
+    led_controller(IND_RUN);
+    led_smoke(1);
+    led_set(LED_BLINK_AMBER);
+    CHECK(get(1, "pulse_on") == 7, "the same fault said again, and every input under it changing: no write");
+    led_fault(2);
+    CHECK(reads(255, 0, 0, LED_FLASH_RED_FAST_MS, LED_FADE_FAST), "the fast red flash is written when it is asked for");
+    led_controller(IND_OFF);
+    led_smoke(0);
 
-    printf("H. a pattern its owner keeps\n");
-    led_set(LED_BLINK_AMBER);           /* written once, as the enclosure wait writes it */
-    led_set(LED_FLASH_RED);             /* the engine's flash stands over it */
-    led_keep(LED_BLINK_AMBER);
-    CHECK(led_red_up() == 1, "the red flash stands: the keeper leaves it");
-    led_release();                      /* the flash ends, as the engine ends it */
-    CHECK(led_dark() == 1, "the flash ended: the button is dark");
-    led_keep(LED_BLINK_AMBER);
-    CHECK(led_dark() == 0 && led_red_up() == 0 && led_asks_press() == 0,
-          "the keeper writes the amber again (red and green pulsing: not dark, not the red, no press asked)");
-    led_keep(LED_BREATHE_TEAL);
-    CHECK(led_asks_press() == 0 && led_red_up() == 0 && led_dark() == 0, "another keeper leaves a light that stands");
-    lamp(LED_WHITE_R, LED_WHITE_G, LED_WHITE_B, 0, 0, 0);
-    led_keep(LED_BREATHE_TEAL);
-    CHECK(led_dark() == 0 && led_asks_press() == 0, "and leaves a controller's solid white as it is");
+    printf("F. forgectrl's own light under the fault's flash\n");
+    led_fault(0);
+    CHECK(reads(255, 110, 0, 350, LED_FADE_FAST), "the flash ended: the amber it stood over is back");
     led_release();
+    CHECK(reads(0, 0, 0, 0, LED_FADE_FAST), "and released: dark");
 
     for (int ch = 1; ch <= 3; ch++) {
         char path[160];

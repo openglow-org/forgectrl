@@ -4,23 +4,27 @@
  * Written by Scott Wiederhold
  * SPDX-License-Identifier: MIT
  *
- * The running controller writes the button's light itself, and reports
- * what that light says in two words: the lamp and why. The GRBL controller
- * publishes them in its state file (<run>/grbl.state, the member
- * "indication"); the cloud client sends them with its job-state report
- * (POST /cool/state, lamp= and why=). The sound player and the panel read
- * them here, for whichever controller the supervisor runs.
+ * The running controller says what its job is doing in two words: the lamp
+ * and why. The GRBL controller publishes them in its state file
+ * (<run>/grbl.state, the member "indication"); the cloud client sends them
+ * with its job-state report (POST /cool/state, lamp= and why=). The
+ * button's light (led.c), the sound player and the panel read them here,
+ * for whichever controller the supervisor runs.
  */
 #define _GNU_SOURCE
 #include "indication.h"
 #include "cool.h"
 #include "jobstream.h"
+#include "led.h"
 #include "super.h"
 
+#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
-static const char *const lamp_names[IND_LAMP_N] = { "off", "press", "run", "wait", "act", "alarm" };
+static const char *const lamp_names[IND_LAMP_N] = { "off", "press", "run", "wait", "act", "alarm",
+                                                     "resume", "armed" };
 static const char *const why_names[IND_WHY_N] = { "", "arm", "pause", "cooling", "feed", "service",
                                                    "sender", "mcode", "lid", "alarm" };
 
@@ -122,4 +126,37 @@ int indication_json(char *buf, size_t len)
     char l[IND_LAMP_MAX], w[IND_WHY_MAX];
     indication_get(l, sizeof(l), w, sizeof(w));
     return snprintf(buf, len, "\"indication\":{\"lamp\":\"%s\",\"why\":\"%s\"}", l, w);
+}
+
+int indication_asks_press(void)
+{
+    int lamp, why;
+    indication_now(&lamp, &why);
+    return lamp == IND_PRESS;
+}
+
+static void *light_thread(void *arg)
+{
+    (void)arg;
+    const struct timespec tick = { 0, INDICATION_LIGHT_MS * 1000000L };
+    int shown = IND_OFF, off_ms = 0;
+    for (;;) {
+        int lamp, why;
+        indication_now(&lamp, &why);
+        if (lamp == IND_OFF && shown != IND_OFF &&
+            (off_ms += INDICATION_LIGHT_MS) < INDICATION_OFF_HOLD_MS)
+            lamp = shown;
+        else
+            off_ms = 0;
+        led_controller(shown = lamp);
+        nanosleep(&tick, NULL);
+    }
+    return NULL;
+}
+
+void indication_start(void)
+{
+    pthread_t t;
+    if (pthread_create(&t, NULL, light_thread, NULL) == 0)
+        pthread_detach(t);
 }

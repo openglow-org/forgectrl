@@ -572,29 +572,17 @@ void flowrun_yield(const char *why)
         yield_tick();
     }
 }
-/* The button as the engine sees it, and the supervisor's motion check. */
-static int led_red, led_released, led_writes, motion_fault_stub;
-static int led_fast;                    /* the red standing is the fast one */
-static int led_unreadable;              /* the LED cannot be read */
-static int led_blue;                    /* the smoke clear's sky blue stands */
-static int led_other;                   /* a controller's light stands */
-void led_set(led_pattern_t p)
+/* What the engine tells the button's light, and the supervisor's motion
+ * check. */
+static int led_red, motion_fault_stub;
+static int led_fast;                    /* the red asked for is the fast one */
+static int led_blue;                    /* the smoke clear is said to run */
+void led_fault(int flash)
 {
-    led_red = p == LED_FLASH_RED || p == LED_FLASH_RED_FAST;
-    led_fast = p == LED_FLASH_RED_FAST;
-    led_blue = p == LED_SOLID_SKYBLUE;
-    led_other = 0;
-    led_released = 0;
-    led_writes++;
+    led_red = flash != 0;
+    led_fast = flash > 1;
 }
-void led_release(void) { led_red = 0; led_blue = 0; led_other = 0; led_released = 1; led_writes++; }
-int led_dark(void) { return led_unreadable ? -1 : !(led_red || led_blue || led_other); }
-int led_skyblue_up(void) { return led_unreadable ? -1 : led_blue; }
-int led_red_up(void) { return led_unreadable ? -1 : led_red; }
-int led_red_period(void)
-{
-    return led_unreadable ? -1 : !led_red ? 0 : led_fast ? LED_FLASH_RED_FAST_MS : LED_FLASH_RED_MS;
-}
+void led_smoke(int on) { led_blue = on; }
 int super_motion_fault(void) { return motion_fault_stub; }
 /* The supervisor's agreed controller, as a case sets it (P); holds_test
  * and holds_wire_test judge the markers' modes themselves. */
@@ -2214,10 +2202,9 @@ static void attention(loop_t *L)
     attn_keep = 1;
     CHECK(!led_red, "a quiet machine: no red");
     settle_and_open(L);
-    int was = led_writes;
     run_tick(L);
     run_tick(L);
-    CHECK(!led_red && led_writes == was, "an OK session: no red");
+    CHECK(!led_red, "an OK session: no red");
 
     /* A failure: red while it stands, and it cannot be acknowledged away. */
     L->dead_down = 1;
@@ -2229,21 +2216,12 @@ static void attention(loop_t *L)
     CHECK(cool_attention_ack() == -1, "an acknowledgment does not end a failure that stands");
     CHECK(led_red, "the red stays");
 
-    /* A controller's write is overwritten, and a standing flash is left alone. */
-    led_red = 0;
-    run_tick(L);
-    CHECK(led_red, "a controller writing over the flash is overwritten on the next tick");
-    was = led_writes;
-    run_tick(L);
-    run_tick(L);
-    CHECK(led_writes == was, "a standing flash is not rewritten");
-
     /* Its cause gone under a job still held: the job's press is the operator's.
      * SENSOR goes once the readings have held long enough (SENSOR_FAIL_CAP). */
     L->dead_down = 0;
     for (int i = 0; i < SENSOR_FAIL_CAP; i++)
         run_tick(L);
-    CHECK(!strcmp(pub_verdict, "OK") && pub_fire_ok && !led_red && led_released,
+    CHECK(!strcmp(pub_verdict, "OK") && pub_fire_ok && !led_red,
           "a pause tier's cause gone under the job: no red, nothing to acknowledge");
     cool_status_json(doc, sizeof(doc));
     json_error_t jerr;
@@ -2313,7 +2291,7 @@ static void attention(loop_t *L)
     CHECK(cool_state == Cool_Smoke && !strcmp(pub_verdict, "ACK") && !pub_fire_ok && led_red &&
           strstr(doc, "\"notices\":[]") != NULL,
           "its cause gone during the smoke phase: ACK all the same, fire blocked, red, no notice");
-    CHECK(!led_blue, "and the red stands in the smoke clear, not the sky blue");
+    CHECK(led_blue, "with the smoke clear said beside it: the red is the light's to put over it (led_pick)");
     CHECK(cool_attention_ack() == 0, "the acknowledgment takes it");
     close_session(L);
     run_idle_tick(L);
@@ -2335,10 +2313,9 @@ static void attention(loop_t *L)
     CHECK(as.standing && as.live && as.live_fail && as.sticky_fail,
           "the attention a reader beside the engine sees: standing, live, fail tier, sticky");
     motion_fault_stub = 0;
-    was = led_writes;
     run_tick(L);
     run_tick(L);
-    CHECK(led_fast && led_writes == was, "a standing fast flash is not rewritten");
+    CHECK(led_fast, "the fast flash stands while the cause does");
     CHECK(attn_latched && attn_sticky, "CRITICAL is the fail tier: it takes the acknowledgment, its window still open");
     CHECK(verdict_has("\"ack_wait\":false"), "while its cause stands nothing waits for the acknowledgment yet");
     kv[0] = NULL;
@@ -2365,7 +2342,7 @@ static void attention(loop_t *L)
     CHECK(!pub_fire_ok && !strcmp(pub_verdict, "ACK"), "and it still stands after that session");
     CHECK(cool_attention_ack() == 0, "the acknowledgment takes it");
     run_idle_tick(L);
-    CHECK(!strcmp(pub_verdict, "OK") && pub_fire_ok && !led_red && led_released, "OK, fire free, the red out");
+    CHECK(!strcmp(pub_verdict, "OK") && pub_fire_ok && !led_red, "OK, fire free, the red out");
     CHECK(verdict_has("\"ack_wait\":false"), "and ack_wait is false again");
     cool_attention_state(&as);
     CHECK(!as.standing && !as.sticky_fail, "and the reader sees nothing standing");
@@ -2486,31 +2463,6 @@ static void attention(loop_t *L)
     motion_fault_stub = 0;
     run_idle_tick(L);
     CHECK(!led_red, "and stops when it is cleared");
-
-    /* The engine puts out only its own flash. A button another owner wrote
-     * since the last tick (the supervisor's amber, a wizard's teal) no longer
-     * reads as the flash, and is left as that owner set it. */
-    motion_fault_stub = 1;
-    run_idle_tick(L);
-    CHECK(led_red, "the flash is up again");
-    motion_fault_stub = 0;
-    led_red = 0;                        /* another owner's pattern landed over it */
-    led_released = 0;
-    int writes = led_writes;
-    run_idle_tick(L);
-    CHECK(led_writes == writes && !led_released, "a button another owner wrote since is not blanked");
-    run_idle_tick(L);
-    CHECK(led_writes == writes, "and the engine does not come back for it");
-    /* An LED that cannot be read is put out all the same: a red left
-     * flashing would say firing is blocked when it is not. */
-    motion_fault_stub = 1;
-    run_idle_tick(L);
-    motion_fault_stub = 0;
-    led_unreadable = 1;
-    led_released = 0;
-    run_idle_tick(L);
-    led_unreadable = 0;
-    CHECK(led_released, "a flash that cannot be read back is put out");
     attn_keep = 0;
 }
 
@@ -2681,15 +2633,14 @@ static void diag_keeps_attention(loop_t *L)
         run_idle_tick(L);
     CHECK(!strcmp(pub_verdict, "ACK") && led_red, "a failure waits for its acknowledgment: ACK, red");
     CHECK(cool_diag_take() == 0, "a diagnostic takes the thermal hardware");
-    led_red = 0;                        /* the diagnostic's side wrote the button */
     run_idle_tick(L);
     CHECK(!strcmp(pub_phase, "diag") && !strcmp(pub_verdict, "ACK") && verdict_has("\"verdict\":\"ACK\""),
           "under the diagnostic the verdict still reads ACK");
     CHECK(!pub_fire_ok && pub_hold, "fire blocked and the hold standing, as under any diagnostic");
-    CHECK(led_red, "and the red flash is put back over what was written");
+    CHECK(led_red, "and the red flash stands under the diagnostic");
     CHECK(cool_attention_ack() == 0, "the Acknowledge is taken under the diagnostic");
     run_idle_tick(L);
-    CHECK(!strcmp(pub_verdict, "OK") && !led_red && led_released, "then the name is OK and the red is out");
+    CHECK(!strcmp(pub_verdict, "OK") && !led_red, "then the name is OK and the red is out");
     CHECK(!pub_fire_ok && pub_hold, "with fire still blocked and the hold standing: the diagnostic's");
     cool_diag_release();
     run_idle_tick(L);
@@ -4443,8 +4394,8 @@ static void tick_until_phase(loop_t *L, cool_state_t want)
     }
 }
 
-/* The smoke clear's light: solid sky blue after a job with an armed window,
- * through the smoke clear and no further, on a dark button only. */
+/* The smoke clear's light: said after a job with an armed window, from the
+ * phase's first pass to its last. */
 static void smoke_light(loop_t *L)
 {
     printf("the smoke clear's light:\n");
@@ -4455,51 +4406,24 @@ static void smoke_light(loop_t *L)
     settle_and_open(L);
     run_tick(L);
     CHECK(!led_blue, "an armed session: none while it runs");
-    session_end_tick(L);
-    CHECK(cool_state == Cool_Smoke && !led_blue, "its end, the button dark on one pass: not yet");
-    run_idle_tick(L);
-    CHECK(cool_state == Cool_Smoke && led_blue, "dark on the next too: sky blue in the smoke clear");
-    int was = led_writes;
-    run_idle_tick(L);
-    CHECK(cool_state == Cool_Smoke && led_blue && led_writes == was, "a standing sky blue is not rewritten");
-    led_blue = 0;
-    led_other = 1;
-    was = led_writes;
-    run_idle_tick(L);
-    CHECK(cool_state == Cool_Smoke && led_other && led_writes == was, "a controller's light is left as it is");
-    led_other = 0;
-    run_idle_tick(L);
-    led_other = 1;                      /* a second light, one pass after the first went out */
-    run_idle_tick(L);
-    led_other = 0;
-    run_idle_tick(L);
-    CHECK(cool_state == Cool_Smoke && !led_blue, "dark for one pass between two lights: no sky blue");
-    run_idle_tick(L);
-    CHECK(cool_state == Cool_Smoke && led_blue, "and a button that stays dark shows it again");
+    L->session = 0;
+    loop_tick(L);
+    fake_now += 1.0;
+    cool_state_report("idle", 0, -1, -1, -1, NULL);
+    CHECK(cool_state == Cool_Run && led_blue, "the report that ends it: sky blue at once, ahead of the engine's tick");
+    engine_tick();
+    CHECK(cool_state == Cool_Smoke && led_blue, "and through the smoke clear");
     tick_until_phase(L, Cool_Thermal);
-    CHECK(cool_state == Cool_Thermal && !led_blue && led_released, "the thermal phase: the button dark");
-    close_session(L);
-
-    /* The phase ends under a controller's light: not the engine's to put out. */
-    settle_and_open(L);
-    session_end_tick(L);
-    led_blue = 0;
-    led_other = 1;
-    was = led_writes;
-    tick_until_phase(L, Cool_Thermal);
-    CHECK(cool_state == Cool_Thermal && led_other && led_writes == was,
-          "a controller's light standing at the phase's end is left");
-    led_other = 0;
+    CHECK(cool_state == Cool_Thermal && !led_blue, "the thermal phase: no sky blue");
     close_session(L);
 
     /* A session whose window never opened has no smoke to clear. */
     L->session = 1;
     tick_unarmed_run(L);
     tick_unarmed_run(L);
-    was = led_writes;
     session_end_tick(L);
     run_idle_tick(L);
-    CHECK(!led_blue && led_writes == was, "a session with no armed window: no sky blue");
+    CHECK(!led_blue, "a session with no armed window: no sky blue");
     kv[0] = NULL;
     close_session(L);
 }
@@ -5691,10 +5615,8 @@ int main(void)
     /* The engine's first tick, on the tree a final close of the pulse
      * device leaves (every holder of the laser latch holding). */
     printf("R0. a fresh engine releases the latch hold the final close left\n");
-    led_blue = 1;                           /* the smoke clear's light of the engine before this one */
     tick("idle", 0);
     CHECK(get_long("cnc/laser_latch_cooling") == 0, "the engine's own hold released at its first tick");
-    CHECK(!led_blue, "and a sky blue left on the button put out, no smoke clear running");
 
     printf("R1. the PIC's health in this log, beside the verdict its readings give\n");
     logbuf[0] = '\0';

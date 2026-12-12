@@ -17,7 +17,7 @@
  *   C. buzz, once: a motion fault's rise, the lamp's rise to alarm
  *   D. double: act (not for the lid), press from wait; at once and every
  *      60 s, three plays in all; nothing for press from run
- *   E. falling, once: wait from run; nothing for wait from off
+ *   E. falling, once: wait from run or from armed; nothing for wait from off
  *   F. priority: a higher rule active silences the lower ones' plays
  *   G. a play the device refuses busy is asked again for 5 s, then dropped
  *   H. volume 0: nothing but the siren, and the siren at full level
@@ -158,6 +158,12 @@ static void decisions(void)
     I.lamp = IND_WAIT;
     I.why = IND_WHY_COOLING;
     CHECK(at(3.0) == SND_FALLING && plays(3.1, 30.0, SND_FALLING) == 0, "wait from run: the falling, once");
+    I.lamp = IND_ARMED;
+    I.why = IND_WHY_NONE;
+    at(40.0);
+    I.lamp = IND_WAIT;
+    I.why = IND_WHY_COOLING;
+    CHECK(at(41.0) == SND_FALLING, "wait from armed: the falling too");
 
     printf("F. priority\n");
     reset();

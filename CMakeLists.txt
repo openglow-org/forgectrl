@@ -333,11 +333,12 @@ target_link_libraries(flowwatch_test m)
 add_executable(slotcalc_test tests/slotcalc_test.c src/slotcalc.c)
 target_compile_options(slotcalc_test PRIVATE -Wall -Wextra)
 
-# Host unit test for the button LED's two readers (led.c against plain files
-# under the test hook GF_LED_ROOT): what the red flash and a breathing white
-# read as, beside a dark lamp and a solid white one.
+# Host unit test for the button's light (led.c against plain files under the
+# test hook GF_LED_ROOT): the light for the inputs, each light as written,
+# and a light written on a change alone.
 add_executable(led_test tests/led_test.c src/led.c)
 target_compile_options(led_test PRIVATE -Wall -Wextra)
+target_link_libraries(led_test pthread)
 # The running controller's indication (indication.c with the real state-file
 # reader over a run directory of the test's own): the vocabulary, the GRBL
 # controller's member, a file without it or past its age, the cloud

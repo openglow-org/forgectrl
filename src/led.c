@@ -1,5 +1,5 @@
 /*
- * led.c - the button LED, while no controller owns it
+ * led.c - the button's light
  * Copyright 2026 514 LLC d/b/a OpenGlow
  * Written by Scott Wiederhold
  * SPDX-License-Identifier: MIT
@@ -8,17 +8,21 @@
  * red, green, and blue emitters behind the button, each with the
  * ledtrig_smooth attributes: target (0 to 255, faded to), speed (the
  * fade rate), and pulse_on/pulse_off in milliseconds, which together
- * make the LED breathe between off and the target on its own. A
- * pattern is written once and the hardware keeps it up, so the wizard
- * spends no thread on it.
+ * make the LED swing between off and the target on its own.
+ *
+ * This file is the only writer of those attributes on the machine, and
+ * nothing reads them back. The light is one function (led_pick) of four
+ * inputs, and it is written when that function's answer changes, so a
+ * pattern's pulse is never restarted under it and one light fades
+ * straight into the next with no dark between them.
  */
 #define _GNU_SOURCE
 #include "led.h"
+#include "indication.h"
 #include "testhook.h"
 
+#include <pthread.h>
 #include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 
 /* The LED class directory, or the test hook GF_LED_ROOT in a host-test
  * run (testhook.h). */
@@ -39,40 +43,83 @@ static void wr(int ch, const char *attr, int val)
     fclose(f);
 }
 
-/* Channel 1 red, 2 green, 3 blue. */
-static void write_pattern(int r, int g, int b, int on_ms, int off_ms, int speed)
+/* Each light: channel 1 red, 2 green, 3 blue; the pulse's half period in
+ * milliseconds (0: solid); the fade's speed. */
+static const struct look {
+    int rgb[3], pulse_ms, speed;
+} looks[] = {
+    [LED_OFF]            = { { 0, 0, 0 }, 0, LED_FADE_FAST },
+    [LED_BREATHE_TEAL]   = { { 0, 180, 200 }, 1400, 16 },
+    [LED_SOLID_WHITE]    = { { LED_WHITE_R, LED_WHITE_G, LED_WHITE_B }, 0, LED_FADE_FAST },
+    [LED_BLINK_AMBER]    = { { 255, 110, 0 }, 350, LED_FADE_FAST },
+    [LED_SOLID_GREEN]    = { { 0, 255, 40 }, 0, LED_FADE_FAST },
+    [LED_FLASH_RED]      = { { 255, 0, 0 }, LED_FLASH_RED_MS, LED_FADE_FAST },
+    [LED_FLASH_RED_FAST] = { { 255, 0, 0 }, LED_FLASH_RED_FAST_MS, LED_FADE_FAST },
+    [LED_SOLID_SKYBLUE]  = { { LED_SKYBLUE_R, LED_SKYBLUE_G, LED_SKYBLUE_B }, 0, LED_FADE_FAST },
+    [LED_SOLID_AMBER]    = { { 255, 110, 0 }, 0, LED_FADE_FAST },
+    [LED_SOLID_RED]      = { { 255, 0, 0 }, 0, LED_FADE_FAST },
+    [LED_BREATHE_GREEN]  = { { 0, 255, 0 }, LED_BREATHE_GREEN_MS, LED_BREATHE_GREEN_SPEED },
+    [LED_BLINK_GREEN]    = { { 0, 255, 0 }, LED_BLINK_GREEN_MS, LED_FADE_FAST },
+    [LED_ARMED_GREEN]    = { { 0, 255, 0 }, 0, LED_FADE_FAST },
+};
+
+static void write_pattern(led_pattern_t p)
 {
-    const int rgb[3] = { r, g, b };
+    const struct look *k = &looks[p];
     for (int ch = 1; ch <= 3; ch++) {
-        /* Stop any pulse before the new target so the fade is clean. */
+        /* The trigger keeps a pulse going under a new target, so any
+         * pulse stops first. */
         wr(ch, "pulse_on", 0);
         wr(ch, "pulse_off", 0);
-        wr(ch, "speed", speed);
-        wr(ch, "target", rgb[ch - 1]);
-        if (on_ms && rgb[ch - 1]) {
-            wr(ch, "pulse_on", on_ms);
-            wr(ch, "pulse_off", off_ms);
+        wr(ch, "speed", k->speed);
+        wr(ch, "target", k->rgb[ch - 1]);
+        if (k->pulse_ms && k->rgb[ch - 1]) {
+            wr(ch, "pulse_on", k->pulse_ms);
+            wr(ch, "pulse_off", k->pulse_ms);
         }
     }
 }
 
+led_pattern_t led_pick(int flash, int lamp, led_pattern_t own, int smoke)
+{
+    if (flash)
+        return flash > 1 ? LED_FLASH_RED_FAST : LED_FLASH_RED;
+    switch (lamp) {
+    case IND_PRESS:  return LED_BREATHE_GREEN;
+    case IND_RESUME: return LED_BLINK_GREEN;
+    case IND_ARMED:  return LED_ARMED_GREEN;
+    case IND_RUN:    return LED_SOLID_WHITE;
+    case IND_WAIT:   return LED_SOLID_AMBER;
+    case IND_ACT:    return LED_BLINK_AMBER;
+    case IND_ALARM:  return LED_SOLID_RED;
+    default:         break;
+    }
+    if (own != LED_OFF)
+        return own;
+    return smoke ? LED_SOLID_SKYBLUE : LED_OFF;
+}
+
+static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+static int in_flash, in_lamp = IND_OFF, in_smoke;
+static led_pattern_t in_own = LED_OFF;
+static int shown = -1;                  /* the light last written; -1: none yet */
+
+/* Called with mu held. */
+static void show(void)
+{
+    led_pattern_t p = led_pick(in_flash, in_lamp, in_own, in_smoke);
+    if ((int)p == shown)
+        return;
+    shown = (int)p;
+    write_pattern(p);
+}
+
 void led_set(led_pattern_t p)
 {
-    switch (p) {
-    case LED_BREATHE_TEAL:  write_pattern(0, 180, 200, 1400, 1400, 16); break;
-    case LED_SOLID_WHITE:   write_pattern(LED_WHITE_R, LED_WHITE_G, LED_WHITE_B, 0, 0, 64); break;
-    case LED_BLINK_AMBER:   write_pattern(255, 110, 0, 350, 350, 160); break;
-    case LED_SOLID_GREEN:   write_pattern(0, 255, 40, 0, 0, 64); break;
-    case LED_FLASH_RED:     write_pattern(255, 0, 0, LED_FLASH_RED_MS, LED_FLASH_RED_MS, 160); break;
-    case LED_FLASH_RED_FAST:
-        write_pattern(255, 0, 0, LED_FLASH_RED_FAST_MS, LED_FLASH_RED_FAST_MS, 160);
-        break;
-    case LED_SOLID_SKYBLUE:
-        write_pattern(LED_SKYBLUE_R, LED_SKYBLUE_G, LED_SKYBLUE_B, 0, 0, 64);
-        break;
-    case LED_OFF:
-    default:                write_pattern(0, 0, 0, 0, 0, 64); break;
-    }
+    pthread_mutex_lock(&mu);
+    in_own = p;
+    show();
+    pthread_mutex_unlock(&mu);
 }
 
 void led_release(void)
@@ -80,98 +127,26 @@ void led_release(void)
     led_set(LED_OFF);
 }
 
-/* One channel's pulse_on in milliseconds, or -1. A pulsing channel's
- * target is the level it swings up to, so the pulse is what says it
- * pulses. */
-static int rd_pulse(int ch)
+void led_fault(int flash)
 {
-    char path[160], text[16];
-    snprintf(path, sizeof(path), "%s/button_led_%d/pulse_on", led_root(), ch);
-    FILE *f = fopen(path, "re");
-    if (!f)
-        return -1;
-    int ok = fgets(text, sizeof(text), f) != NULL;
-    fclose(f);
-    return ok ? atoi(text) : -1;
+    pthread_mutex_lock(&mu);
+    in_flash = flash;
+    show();
+    pthread_mutex_unlock(&mu);
 }
 
-int led_asks_press(void)
+void led_smoke(int on)
 {
-    int p[3] = { rd_pulse(1), rd_pulse(2), rd_pulse(3) };
-    if (p[0] < 0 && p[1] < 0 && p[2] < 0)
-        return -1;
-    return p[0] > 0 && p[1] > 0 && p[2] > 0;
+    pthread_mutex_lock(&mu);
+    in_smoke = on;
+    show();
+    pthread_mutex_unlock(&mu);
 }
 
-/* One channel's target, or -1. */
-static int rd_target(int ch)
+void led_controller(int lamp)
 {
-    char path[160], text[16];
-    snprintf(path, sizeof(path), "%s/button_led_%d/target", led_root(), ch);
-    FILE *f = fopen(path, "re");
-    if (!f)
-        return -1;
-    int ok = fgets(text, sizeof(text), f) != NULL;
-    fclose(f);
-    return ok ? atoi(text) : -1;
-}
-
-/* The red flash, and nothing over it: red pulsing, green and blue dark (a
- * write of another pattern landing in the middle of the red's leaves them
- * lit, and that is not the red). */
-int led_red_up(void)
-{
-    int p[3] = { rd_pulse(1), rd_pulse(2), rd_pulse(3) };
-    if (p[0] < 0 && p[1] < 0 && p[2] < 0)
-        return -1;
-    return p[0] > 0 && p[1] <= 0 && p[2] <= 0 && rd_target(2) <= 0 && rd_target(3) <= 0;
-}
-
-/* Which red: the red channel's pulse_on, read once the red stands. */
-int led_red_period(void)
-{
-    int up = led_red_up();
-    if (up != 1)
-        return up;
-    return rd_pulse(1);
-}
-
-/* The solid sky blue: nothing pulsing, the targets at its levels. One
- * channel that cannot be read is no answer. */
-int led_skyblue_up(void)
-{
-    static const int rgb[3] = { LED_SKYBLUE_R, LED_SKYBLUE_G, LED_SKYBLUE_B };
-    int up = 1;
-    for (int ch = 1; ch <= 3; ch++) {
-        int p = rd_pulse(ch), t = rd_target(ch);
-        if (p < 0 || t < 0)
-            return -1;
-        if (p > 0 || t != rgb[ch - 1])
-            up = 0;
-    }
-    return up;
-}
-
-/* Dark: nothing pulsing, every target at 0. One channel that cannot be read
- * is no answer. */
-int led_dark(void)
-{
-    for (int ch = 1; ch <= 3; ch++) {
-        int p = rd_pulse(ch), t = rd_target(ch);
-        if (p < 0 || t < 0)
-            return -1;
-        if (p > 0 || t > 0)
-            return 0;
-    }
-    return 1;
-}
-
-/* The red flash stands over every pattern here and leaves the button dark
- * when it ends, so a pattern written once is gone after it. Its owner puts
- * it back on its next pass; a button that is lit, by the flash or by
- * anything else, is left as it is. */
-void led_keep(led_pattern_t p)
-{
-    if (led_dark() == 1)
-        led_set(p);
+    pthread_mutex_lock(&mu);
+    in_lamp = lamp;
+    show();
+    pthread_mutex_unlock(&mu);
 }

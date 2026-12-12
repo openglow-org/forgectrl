@@ -153,9 +153,9 @@ jobs:
         run: ./build/flowrun_test
       - name: "slotcalc_test (a reset of every setting is taken only when the next boot comes back to this system)"
         run: ./build/slotcalc_test
-      - name: "led_test (the button LED's readers: the red flash and a breathing white told from a dark lamp, a solid white, and a red with another pattern under it)"
+      - name: "led_test (the button's light: the light for the fault, the controller's word, forgectrl's own light and the smoke clear; each of the job's lights as written; one light straight to the next; a standing light not written again)"
         run: ./build/led_test
-      - name: "indication_test (the running controller's light: the vocabulary, the GRBL state file's member, a file without it or past its age, the cloud client's report, no controller)"
+      - name: "indication_test (what the running controller says: the vocabulary, the GRBL state file's member, a file without it or past its age, the cloud client's report, no controller, the lamp handed to the button's light within 0.15 s, an off of an instant between two lights held back)"
         run: ./build/indication_test
       - name: "sound_test (the sound player: each rule and their priority, the repeats, the busy retry, the volume, the button's silence, the sounds against the reference, the device written whole)"
         run: ./build/sound_test

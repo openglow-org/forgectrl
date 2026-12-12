@@ -441,15 +441,11 @@ static void broker_open_locked(void)
  * switches cannot be read: no controller until the enclosure closes,
  * /mode says "waiting" and why, and the button blinks amber so the
  * machine itself asks for the lid. The gate comes here on every pass of
- * the wait, and each one keeps the amber: the cooling engine's red flash
- * stands over it and leaves the button dark when it ends. Called with mu
- * held. */
+ * the wait. Called with mu held. */
 static void wait_enter_locked(const char *why)
 {
-    if (enclosure_wait && strcmp(why, wait_why) == 0) {
-        led_keep(LED_BLINK_AMBER);
+    if (enclosure_wait && strcmp(why, wait_why) == 0)
         return;
-    }
     fflog(LOG_WARNING, "super: %s - the motion check waits for it to "
                        "close; no controller until then", why);
     snprintf(wait_why, sizeof(wait_why), "%s", why);
